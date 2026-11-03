@@ -24,6 +24,7 @@ xcuserdata/
 *.key
 *.pem
 *.der
+!/Native/vendor/idevice/src/apple-root-ca.der
 *.cer
 *.crt
 *.ipa

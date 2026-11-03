@@ -428,9 +428,19 @@ async fn tls_connect(
 
     crate::ensure_default_crypto_provider();
 
-    let roots = rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
+    // Apple's signing server can chain to Apple Root CA, which is absent
+    // from webpki-roots. Scope this additional trust anchor to that host.
+    // https://www.apple.com/appleca/AppleIncRootCertificate.cer
+    if host.eq_ignore_ascii_case("gs.apple.com") {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                include_bytes!("apple-root-ca.der").as_slice(),
+            ))
+            .map_err(|error| IdeviceError::Http(format!("invalid Apple Root CA: {error}")))?;
+    }
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -438,7 +448,10 @@ async fn tls_connect(
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| IdeviceError::Http(format!("invalid TLS server name `{host}`")))?;
-    let tls = connector.connect(server_name, tcp).await?;
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|error| IdeviceError::Http(format!("TLS handshake with {host}: {error}")))?;
     Ok(Box::new(tls))
 }
 
