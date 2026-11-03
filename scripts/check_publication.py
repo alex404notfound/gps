@@ -21,8 +21,10 @@ LOCAL_ONLY = {
     "docs/rebuild-validation.md", "docs/additional-artifact-findings.md",
     "docs/recovery-tool.md", "docs/cellular-routing-research.md",
 }
-# Public, synthetic TLS fixtures. No blanket exception for private-key files.
-FIXTURES = {
+# Public certificates and synthetic TLS fixtures, pinned by path and content.
+PINNED_TLS_FILES = {
+    # https://www.apple.com/appleca/AppleIncRootCertificate.cer
+    "Native/vendor/idevice/src/apple-root-ca.der": "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024",
     "Native/vendor/idevice/tests/fixtures/lockdown_tls/device.cert.der": "ceb5c22f76ca0733e5c330047fc07b475b27cbada175fd122a5af5432c9ddde4",
     "Native/vendor/idevice/tests/fixtures/lockdown_tls/device.key.der": "eb7300a2b9a6480de322c55e0dad5a5032f69b7a56b2ae530d62123ac70ee25b",
     "Native/vendor/idevice/tests/fixtures/lockdown_tls/other.cert.der": "c2ff243ae5ba935a18df3f4732dedf190516189234d62ef3469d92dda3644e0a",
@@ -121,9 +123,9 @@ def inspect_index_contents(entries, errors):
 
 
 def inspect_bytes(name, data, source, errors):
-    if name in FIXTURES:
-        if hashlib.sha256(data).hexdigest() != FIXTURES[name]:
-            errors.append((name, f"{source}: synthetic fixture changed; review provenance before updating its hash"))
+    if name in PINNED_TLS_FILES:
+        if hashlib.sha256(data).hexdigest() != PINNED_TLS_FILES[name]:
+            errors.append((name, f"{source}: pinned TLS file changed; review provenance before updating its hash"))
     else:
         for label, pattern in PATTERNS.items():
             if re.search(pattern, data):
@@ -177,7 +179,7 @@ def inspect_sources(paths):
                 or name in LOCAL_ONLY
                 or relative.name.startswith(".env")
                 or name.endswith(".local.xcconfig")
-                or (relative.suffix.lower() in BLOCKED_SUFFIXES and name not in FIXTURES)):
+                or (relative.suffix.lower() in BLOCKED_SUFFIXES and name not in PINNED_TLS_FILES)):
             errors.append((name, "private data, local output, or binary artifact path"))
             continue
         if name in indexed:
