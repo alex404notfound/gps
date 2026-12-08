@@ -428,6 +428,28 @@ pub async fn install_ddi(
     handshake: &mut crate::rsd::RsdHandshake,
     assets: &Cryptex1Assets,
 ) -> Result<InstalledCryptex, IdeviceError> {
+    install_ddi_owned(
+        provider,
+        handshake,
+        Cryptex1Assets::from_parts(
+            assets.image.clone(),
+            assets.trustcache.clone(),
+            assets.info.clone(),
+            assets.volumehash.clone(),
+            assets.build_identity.clone(),
+        ),
+    )
+    .await
+}
+
+/// Installs a cryptex while taking ownership of its payload buffers, avoiding
+/// whole-image copies for callers that loaded the assets specifically to install.
+#[cfg(all(feature = "rsd", feature = "tss"))]
+pub async fn install_ddi_owned(
+    provider: &mut impl crate::provider::RsdProvider,
+    handshake: &mut crate::rsd::RsdHandshake,
+    assets: Cryptex1Assets,
+) -> Result<InstalledCryptex, IdeviceError> {
     use crate::RsdService as _;
 
     async fn client<P: crate::provider::RsdProvider>(
@@ -462,15 +484,16 @@ pub async fn install_ddi(
         .ok_or(CryptexdError::MissingField("Cryptex1,Ticket"))?
         .to_vec();
 
+    let properties = assets.cryptex1_properties()?;
     client(provider, handshake)
         .await?
         .install(CryptexInstallRequest::new(
-            assets.image.clone(),
-            assets.trustcache.clone(),
+            assets.image,
+            assets.trustcache,
             im4m,
-            assets.info.clone(),
-            assets.volumehash.clone(),
-            assets.cryptex1_properties()?,
+            assets.info,
+            assets.volumehash,
+            properties,
         ))
         .await?;
 

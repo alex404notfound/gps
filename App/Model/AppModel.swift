@@ -10,22 +10,29 @@ final class AppModel {
     let renewal = RenewalModel.shared
     var selectedCoordinate: Coordinate?
     var selectedName = "Selected location"
-    var searchQuery = ""
+    var searchQuery = "" {
+        didSet {
+            guard normalizedSearchQuery != oldValue.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+            invalidateSearch()
+        }
+    }
     var searchResults: [SearchResult] = []
     var isSearching = false
     var favorites: [SavedPlace] = []
     var recentPlaces: [SavedPlace] = []
     var connectionState: ConnectionState = .notConfigured {
-        didSet { persistDiagnostics() }
+        didSet {
+            if oldValue.title != connectionState.title { persistDiagnostics() }
+        }
     }
     var operationState: OperationState = .idle
     var lastAppliedCoordinate: Coordinate?
     var statusMessage: String? {
-        didSet { persistDiagnostics() }
+        didSet { statusIsFromSearch = false }
     }
     var setupSummary: String?
     var configuredHost: String?
-    var profileExpiration: Date?
+    private(set) var diagnosticText = ""
     var monitorStatus = "Location monitoring starts after Set."
     var monitorAccessNotice: String?
     var reportedSourceStatus: String?
@@ -38,20 +45,28 @@ final class AppModel {
     @ObservationIgnored private let session: LocationSession
     @ObservationIgnored private let monitor = LocationMonitor()
     @ObservationIgnored private let keychain = SetupKeychain()
-    @ObservationIgnored private let places = PlaceStore()
-    @ObservationIgnored private var configuration: SetupConfiguration?
+    @ObservationIgnored private let placeWriter: PlaceWriter
+    private(set) var isLoadingPlaces = true
+    private(set) var needsPlaceRecovery = false
+    private(set) var placeRecoveryURL: URL?
+    @ObservationIgnored private var placeTransactionTail: Task<Void, Never>?
+    @ObservationIgnored private var configuration: SetupConfiguration? {
+        didSet {
+            if (oldValue == nil) != (configuration == nil) { persistDiagnostics() }
+        }
+    }
     @ObservationIgnored private var activeSearch: MKLocalSearch?
     @ObservationIgnored private var searchGeneration = 0
+    @ObservationIgnored private var statusIsFromSearch = false
     @ObservationIgnored private var actionInProgress = false
+    // Invalidates queued callbacks when a connection is replaced or disconnected.
+    @ObservationIgnored private var sessionPresentationGeneration: UInt64 = 0
+    @ObservationIgnored private var terminalEventRevision: UInt64 = 0
     @ObservationIgnored private var events: [String] = []
-    @ObservationIgnored private var writingDiagnostics = false
     @ObservationIgnored private lazy var diagnosticsWriter = CoalescingFileWriter(url: diagnosticsURL) { [weak self] in
         Task { @MainActor [weak self] in
             guard let self, self.statusMessage == nil else { return }
-            // Reporting a failed write must not schedule another failed write.
-            self.writingDiagnostics = true
             self.statusMessage = "Diagnostics could not be saved for USB export."
-            self.writingDiagnostics = false
         }
     }
     @ObservationIgnored private var pendingImportAttempted = false
@@ -71,15 +86,22 @@ final class AppModel {
         setupDirectory.appendingPathComponent("diagnostics.txt")
     }
 
-    init(transport: any LocationTransport = NativeLocationTransport()) {
+    init(transport: any LocationTransport = NativeLocationTransport(), places: PlaceStore = PlaceStore()) {
         session = LocationSession(transport: transport)
+        placeWriter = PlaceWriter(store: places)
         monitor.onEvent = { [weak self] event in self?.handleMonitorEvent(event) }
-        profileExpiration = ProvisioningStatus.embeddedExpiration()
-        do {
-            let stored = try places.load()
-            favorites = stored.favorites
-            recentPlaces = stored.recent
-        } catch { statusMessage = "Saved places could not be loaded. \(error.localizedDescription)" }
+        // Install the read as the first transaction before any edit can be submitted.
+        placeTransactionTail = Task { [weak self, placeWriter] in
+            do {
+                let stored = try await placeWriter.load()
+                self?.favorites = stored.favorites
+                self?.recentPlaces = stored.recent
+            } catch {
+                self?.needsPlaceRecovery = true
+                self?.statusMessage = "Saved places could not be loaded, so they are protected from being overwritten. \(error.localizedDescription)"
+            }
+            self?.isLoadingPlaces = false
+        }
         restoreSetup()
         record("App opened; previous device location is not assumed.")
         observeNetworkPath()
@@ -87,7 +109,7 @@ final class AppModel {
 
     deinit { pathMonitor.cancel() }
 
-    var diagnosticText: String {
+    private func makeDiagnosticText() -> String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
         return (["GPS Reconstruction \(version) (build \(build))", "iOS \(UIDevice.current.systemVersion)",
@@ -96,13 +118,24 @@ final class AppModel {
                  "Reported location has not been independently verified.", ""] + events).joined(separator: "\n")
     }
 
-    func search() async {
+    private var normalizedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func invalidateSearch() {
         searchGeneration += 1
-        let generation = searchGeneration
         activeSearch?.cancel()
+        activeSearch = nil
         searchResults = []
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { isSearching = false; return }
+        isSearching = false
+        if statusIsFromSearch { statusMessage = nil }
+    }
+
+    func search() async {
+        invalidateSearch()
+        let generation = searchGeneration
+        let query = normalizedSearchQuery
+        guard !query.isEmpty else { return }
         isSearching = true
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
@@ -124,9 +157,13 @@ final class AppModel {
                                     subtitle: item.placemark.title ?? coordinate.formatted, coordinate: coordinate)
             }
             statusMessage = searchResults.isEmpty ? "No places found. Try a city, address, or enter coordinates." : nil
+            statusIsFromSearch = searchResults.isEmpty
         } catch {
             guard generation == searchGeneration else { return }
-            if !Task.isCancelled { statusMessage = "Search unavailable. You can still enter coordinates." }
+            if !Task.isCancelled {
+                statusMessage = "Search unavailable. You can still enter coordinates."
+                statusIsFromSearch = true
+            }
         }
         guard generation == searchGeneration else { return }
         activeSearch = nil
@@ -139,31 +176,68 @@ final class AppModel {
         guard coordinate.isValid else { statusMessage = GPSError.invalidCoordinate.localizedDescription; return }
         selectedCoordinate = coordinate
         selectedName = name.isEmpty ? "Selected location" : name
-        searchGeneration += 1
-        activeSearch?.cancel()
-        activeSearch = nil
-        isSearching = false
-        searchResults = []
+        invalidateSearch()
         statusMessage = nil
     }
 
-    func saveFavorite() {
+    func saveFavorite() async {
         guard let selectedCoordinate, selectedCoordinate.isValid else { return }
-        guard !favorites.contains(where: { $0.coordinate == selectedCoordinate }) else {
-            statusMessage = "This location is already saved."
-            return
-        }
-        favorites.append(SavedPlace(name: selectedName, coordinate: selectedCoordinate))
-        if let detail = persistPlaces() {
-            statusMessage = "Your places could not be saved. \(detail)"
+        let name = selectedName
+        await enqueuePlaceTransaction { [weak self] in
+            guard let self else { return }
+            guard !self.favorites.contains(where: { $0.coordinate == selectedCoordinate }) else {
+                self.statusMessage = "This location is already saved."
+                return
+            }
+            var candidate = self.favorites
+            candidate.append(SavedPlace(name: name, coordinate: selectedCoordinate))
+            if let detail = await self.persistPlaces(PlaceCollection(favorites: candidate, recent: self.recentPlaces)) {
+                self.statusMessage = "Your places could not be saved. \(detail)"
+            } else {
+                self.favorites = candidate
+            }
         }
     }
 
-    func deleteFavorite(_ id: UUID) {
-        favorites.removeAll { $0.id == id }
-        if let detail = persistPlaces() {
-            statusMessage = "Your places could not be saved. \(detail)"
+    func deleteFavorite(_ id: UUID) async {
+        await enqueuePlaceTransaction { [weak self] in
+            guard let self else { return }
+            var candidate = self.favorites
+            candidate.removeAll { $0.id == id }
+            if let detail = await self.persistPlaces(PlaceCollection(favorites: candidate, recent: self.recentPlaces)) {
+                self.statusMessage = "Your places could not be saved. \(detail)"
+            } else {
+                self.favorites = candidate
+            }
         }
+    }
+
+    func recoverSavedPlaces() async {
+        await enqueuePlaceTransaction { [weak self] in
+            guard let self, self.needsPlaceRecovery else { return }
+            do {
+                let backup = try await self.placeWriter.moveExistingFileAside()
+                self.favorites = []
+                self.recentPlaces = []
+                self.needsPlaceRecovery = false
+                self.placeRecoveryURL = backup
+                self.statusMessage = backup == nil
+                    ? "No saved places file was found. You can save places again."
+                    : "Your saved places backup is ready to share. You can save new places again."
+            } catch {
+                self.statusMessage = "Could not protect the existing saved places file. Nothing was cleared. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func enqueuePlaceTransaction(_ operation: @escaping @MainActor () async -> Void) async {
+        let previous = placeTransactionTail
+        let transaction = Task { @MainActor in
+            await previous?.value
+            await operation()
+        }
+        placeTransactionTail = transaction
+        await transaction.value
     }
 
     func importSetup(from url: URL) async {
@@ -174,8 +248,8 @@ final class AppModel {
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
             let imported = try validatedSetup(at: url)
-            try await storeSetup(imported)
-            statusMessage = "Setup saved securely. Turn on your local VPN, then connect."
+            let teardownNotice = try await storeSetup(imported)
+            statusMessage = teardownNotice ?? "Setup saved securely. Turn on your local VPN, then connect."
             record("Imported setup with a pinned device identity.")
         } catch {
             statusMessage = error.localizedDescription
@@ -194,13 +268,14 @@ final class AppModel {
         actionInProgress = true
         defer { actionInProgress = false }
 
+        let teardownNotice: String?
         do {
             let directoryValues = try setupDirectory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard directoryValues.isDirectory == true, directoryValues.isSymbolicLink != true else {
                 throw GPSError.invalidSetup("The pending setup directory is not a regular app directory.")
             }
             let imported = try validatedSetup(at: url)
-            try await storeSetup(imported)
+            teardownNotice = try await storeSetup(imported)
         } catch {
             statusMessage = "Pending setup was not imported. The copied file remains in app storage. \(error.localizedDescription)"
             record("Pending setup import failed; copied file retained.")
@@ -209,7 +284,7 @@ final class AppModel {
 
         do {
             try FileManager.default.removeItem(at: url)
-            statusMessage = "Setup imported securely. Turn on LocalDevVPN, then connect."
+            statusMessage = teardownNotice ?? "Setup imported securely. Turn on LocalDevVPN, then connect."
             record("Pending setup imported; copied credential file removed.")
         } catch {
             statusMessage = "Setup imported, but pending-setup.json could not be removed. Delete the copied file from this app's files before sharing a container backup."
@@ -239,8 +314,8 @@ final class AppModel {
         defer { actionInProgress = false }
         updated.transport.host = host
         do {
-            try await storeSetup(updated)
-            statusMessage = "Device IP saved. Turn on LocalDevVPN, then connect."
+            let teardownNotice = try await storeSetup(updated)
+            statusMessage = teardownNotice ?? "Device IP saved. Turn on LocalDevVPN, then connect."
             record("Connection address updated; paired identity retained.")
         } catch {
             statusMessage = error.localizedDescription
@@ -261,13 +336,22 @@ final class AppModel {
         }
         actionInProgress = true
         defer { actionInProgress = false }
+        sessionPresentationGeneration &+= 1
+        let presentationGeneration = sessionPresentationGeneration
         connectionState = .connecting
         statusMessage = nil
         if let directHost { directConnectionResult = "Connecting directly to \(directHost)…" }
         record("\(directHost == nil ? "Connect" : "Direct pairing test") requested. \(networkPathSummary)")
         var failure: Error?
         do {
-            try await session.connect(configuration: configuration)
+            try await session.connect(configuration: configuration) { [weak self] failure in
+                Task { @MainActor [weak self] in
+                    self?.handleTerminalSessionFailure(
+                        presentationGeneration: presentationGeneration,
+                        failure: failure
+                    )
+                }
+            }
             if let directHost { directConnectionResult = "\(directHost): Connected to the developer location service." }
             record("Authenticated developer location service connected.")
         } catch {
@@ -310,11 +394,25 @@ final class AppModel {
         guard !actionInProgress else { statusMessage = GPSError.busy.localizedDescription; return }
         actionInProgress = true
         defer { actionInProgress = false }
+        sessionPresentationGeneration &+= 1
         var failure: Error?
         do { try await session.disconnect(); record("Disconnected; no implicit reset requested.") }
         catch { failure = error }
         monitor.stop()
         await updateSession(failure: failure)
+    }
+
+    private func handleTerminalSessionFailure(
+        presentationGeneration: UInt64,
+        failure: String
+    ) {
+        guard presentationGeneration == sessionPresentationGeneration else { return }
+        terminalEventRevision &+= 1
+        monitor.stop()
+        connectionState = .failed(failure)
+        operationState = .idle
+        statusMessage = LocationSession.terminalFailureNotice
+        record("Terminal heartbeat failure ended the session; no reset was requested.")
     }
 
     func apply() async {
@@ -335,11 +433,17 @@ final class AppModel {
             do {
                 try await self.session.apply(selectedCoordinate)
                 let elapsed = self.elapsedMilliseconds(since: startedAt)
-                self.recentPlaces.removeAll { $0.coordinate == selectedCoordinate }
-                self.recentPlaces.insert(SavedPlace(name: name, coordinate: selectedCoordinate), at: 0)
-                self.recentPlaces = Array(self.recentPlaces.prefix(12))
-                if let detail = self.persistPlaces() {
-                    storageMessage = "Location request accepted, but recent places could not be saved. \(detail)"
+                await self.enqueuePlaceTransaction { [weak self] in
+                    guard let self else { return }
+                    var candidateRecent = self.recentPlaces
+                    candidateRecent.removeAll { $0.coordinate == selectedCoordinate }
+                    candidateRecent.insert(SavedPlace(name: name, coordinate: selectedCoordinate), at: 0)
+                    candidateRecent = Array(candidateRecent.prefix(12))
+                    if let detail = await self.persistPlaces(PlaceCollection(favorites: self.favorites, recent: candidateRecent)) {
+                        storageMessage = "Location request accepted, but recent places could not be saved. \(detail)"
+                    } else {
+                        self.recentPlaces = candidateRecent
+                    }
                 }
                 self.record("Apply command accepted after \(elapsed) ms; no independent location readback.")
             } catch {
@@ -367,7 +471,6 @@ final class AppModel {
                 try await self.session.reset()
                 let elapsed = self.elapsedMilliseconds(since: startedAt)
                 self.record("Reset command sent after \(elapsed) ms; no acknowledgement or independent location readback.")
-                self.monitor.beginResetVerification()
             } catch {
                 failure = error
                 self.monitor.stop()
@@ -377,8 +480,8 @@ final class AppModel {
                     : "Reset command was not confirmed after \(elapsed) ms.")
             }
             await self.updateSession(failure: failure)
-            if failure == nil {
-                self.statusMessage = "Reset command sent. Check Maps to verify your current location."
+            if failure == nil, self.connectionState.isConnected {
+                self.monitor.beginResetVerification()
             }
         }
     }
@@ -448,17 +551,26 @@ final class AppModel {
         return imported
     }
 
-    private func storeSetup(_ imported: SetupConfiguration) async throws {
+    private func storeSetup(_ imported: SetupConfiguration) async throws -> String? {
         try validateIdentity(imported)
         let encoded = try imported.encoded()
-        monitor.stop()
-        try await session.disconnect()
-        connectionState = .disconnected
-        operationState = .idle
         try keychain.save(encoded)
         configuration = imported
         setupSummary = imported.device.name ?? "Paired iPhone"
         configuredHost = imported.transport.host
+
+        sessionPresentationGeneration &+= 1
+        monitor.stop()
+        do {
+            try await session.disconnect()
+        } catch {
+            await updateSession(failure: error)
+            record("Saved replacement setup; previous session could not be closed.")
+            return "Setup saved, but the previous connection could not be closed. Disconnect before reconnecting."
+        }
+        connectionState = .disconnected
+        operationState = .idle
+        return nil
     }
 
     private func privateIPv4Address(from input: String) -> String? {
@@ -478,7 +590,18 @@ final class AppModel {
     }
 
     private func updateSession(failure: Error? = nil, storageMessage: String? = nil) async {
+        let terminalRevision = terminalEventRevision
         let snapshot = await session.snapshot()
+        guard terminalRevision == terminalEventRevision else {
+            // Preserve the result of the serialized Set or Reset while leaving
+            // the terminal connection state and notice untouched.
+            lastAppliedCoordinate = snapshot.lastApplied
+            return
+        }
+        applySessionSnapshot(snapshot, failure: failure, storageMessage: storageMessage)
+    }
+
+    private func applySessionSnapshot(_ snapshot: SessionSnapshot, failure: Error? = nil, storageMessage: String? = nil) {
         connectionState = snapshot.connection
         operationState = snapshot.operation
         lastAppliedCoordinate = snapshot.lastApplied
@@ -494,7 +617,7 @@ final class AppModel {
             }
             if !hasIndeterminateNotice { statusMessage = failure.localizedDescription }
         }
-        if failure == nil, let storageMessage { statusMessage = storageMessage }
+        if failure == nil, snapshot.connection.isConnected, let storageMessage { statusMessage = storageMessage }
     }
 
     private func handleMonitorEvent(_ event: LocationMonitor.Event) {
@@ -566,9 +689,10 @@ final class AppModel {
         }
     }
 
-    private func persistPlaces() -> String? {
+    private func persistPlaces(_ collection: PlaceCollection) async -> String? {
+        guard !needsPlaceRecovery else { return "The existing saved places file is protected after a load error." }
         do {
-            try places.save(PlaceCollection(favorites: favorites, recent: recentPlaces))
+            try await placeWriter.save(collection)
             return nil
         } catch {
             return error.localizedDescription
@@ -612,8 +736,9 @@ final class AppModel {
     }
 
     private func persistDiagnostics() {
-        guard !writingDiagnostics else { return }
-        diagnosticsWriter.schedule(Data(diagnosticText.utf8))
+        let snapshot = makeDiagnosticText()
+        diagnosticText = snapshot
+        diagnosticsWriter.schedule(Data(snapshot.utf8))
     }
 
     private func withBackgroundTime(name: String, operation: () async -> Void) async {

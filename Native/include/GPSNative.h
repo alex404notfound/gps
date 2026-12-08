@@ -37,6 +37,15 @@ int32_t gps_native_set(GPSNativeSession *session,
 
 int32_t gps_native_reset(GPSNativeSession *session, char **out_error);
 
+// Call once with exclusive access to the session. Transfers a read descriptor
+// that reaches EOF when the worker exits, or returns -1 if unavailable.
+// The caller owns the descriptor and must close it after monitoring stops.
+int32_t gps_native_take_worker_exit_fd(GPSNativeSession *session);
+
+// Polls once for a terminal connection failure. Returns 1 when out_failure
+// receives an allocated message, 0 when no event is waiting. Free the message.
+int32_t gps_native_poll_failure(GPSNativeSession *session, char **out_failure);
+
 // A one-off, authenticated misagent operation. It never opens DVT or changes
 // location. A profile must be an Apple CMS mobileprovision for this app and
 // the paired device, at most 2 MiB. Installation succeeds only after exact

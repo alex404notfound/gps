@@ -59,31 +59,36 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         let cleanIdentifier = identifier.map { String(format: "%02x", $0) }.joined()
         let baseURL = serverURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
-        // 1. If adiPb is present, attempt v3 /v3/get_headers
+        // 1. If adiPb is present, use v3 /v3/get_headers. Do not fall back to v1:
+        // it returns the server's own identity, not this provisioned machine.
         if !adiPb.isEmpty {
-            if let v3HeadersURL = URL(string: "\(baseURL)/\(Constants.URLs.v3GetHeaders)") {
-                var postReq = URLRequest(url: v3HeadersURL)
-                postReq.timeoutInterval = Constants.Anisette.remoteRequestTimeout
-                postReq.httpMethod = "POST"
-                postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                postReq.cachePolicy = .reloadIgnoringLocalCacheData
-
-                let payload: [String: String] = [
-                    "identifier": cleanIdentifier,
-                    "adi_pb": Data(adiPb).base64EncodedString()
-                ]
-                postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-                if let (data, response) = try? await URLSession.shared.data(for: postReq),
-                   let httpResp = response as? HTTPURLResponse, httpResp.isSuccess,
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-                    if let result = json["result"], result == "GetHeadersError" {
-                        let msg = json["message"] ?? "GetHeadersError"
-                        throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
-                    }
-                    return try AnisetteDataResponse(from: json)
-                }
+            guard let v3HeadersURL = URL(string: "\(baseURL)/\(Constants.URLs.v3GetHeaders)") else {
+                throw AnisetteError.invalidURL
             }
+            var postReq = URLRequest(url: v3HeadersURL)
+            postReq.timeoutInterval = Constants.Anisette.remoteRequestTimeout
+            postReq.httpMethod = "POST"
+            postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            postReq.cachePolicy = .reloadIgnoringLocalCacheData
+
+            let payload: [String: String] = [
+                "identifier": cleanIdentifier,
+                "adi_pb": Data(adiPb).base64EncodedString()
+            ]
+            postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+            let (data, response) = try await URLSession.shared.data(for: postReq)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.isSuccess else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                throw AnisetteError.badServerResponse(statusCode: status, payload: "v3 get_headers HTTP \(status)")
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+                throw AnisetteError.invalidAnisetteData
+            }
+            if let result = json["result"], result == "GetHeadersError" {
+                throw AnisetteError.badServerResponse(statusCode: -1, payload: json["message"] ?? "GetHeadersError")
+            }
+            return try AnisetteDataResponse(from: json)
         }
 
         // 2. Fallback to legacy v1 root GET

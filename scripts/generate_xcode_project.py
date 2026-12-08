@@ -77,7 +77,7 @@ for name in ("Debug", "Release"):
     debug = name == "Debug"
     common = {
         "CLANG_ENABLE_MODULES": "YES", "CLANG_ENABLE_OBJC_ARC": "YES", "GCC_C_LANGUAGE_STANDARD": "gnu17",
-        "IPHONEOS_DEPLOYMENT_TARGET": "17.4", "SDKROOT": "iphoneos", "SWIFT_VERSION": "6.0", "ARCHS": "arm64",
+        "IPHONEOS_DEPLOYMENT_TARGET": "26.5", "SDKROOT": "iphoneos", "SWIFT_VERSION": "6.0", "ARCHS": "arm64",
         "SWIFT_STRICT_CONCURRENCY": "complete", "DEBUG_INFORMATION_FORMAT": "dwarf" if debug else "dwarf-with-dsym",
         "SWIFT_OPTIMIZATION_LEVEL": "-Onone" if debug else "-O", "ENABLE_USER_SCRIPT_SANDBOXING": "NO",
         "ENABLE_TESTABILITY": "YES" if debug else "NO", "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "DEBUG" if debug else "",

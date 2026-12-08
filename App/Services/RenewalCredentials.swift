@@ -5,12 +5,15 @@ import SideSign
 struct RenewalCredentialState: Codable, Sendable {
     var anisetteIdentifier: UUID
     var anisetteProvisioning: Data?
+    /// Server and client identity that created `anisetteProvisioning`; nil for older saves.
+    var anisetteIdentity: String?
     var email: String?
     var authSession: AuthSession?
 
     init() {
         anisetteIdentifier = UUID()
         anisetteProvisioning = nil
+        anisetteIdentity = nil
         email = nil
         authSession = nil
     }

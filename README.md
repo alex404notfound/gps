@@ -1,30 +1,11 @@
 # GPS Rebuilt
 
-An experimental iPhone app for simulating GPS locations. Search for a place, pick a point on the map, or enter coordinates. Save favorites and reset the simulated location when finished.
+<img src="App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="72" height="72" alt="GPS Rebuilt app icon">
 
-Uses LocalDevVPN and an existing pairing setup to work without a connected Mac. Includes on-device signing renewal and Shortcuts support.
+GPS Rebuilt is an iPhone app that lets you temporarily change the location your phone reports to apps. Search for a place, tap the map, or enter coordinates. You can save favorites and revisit recently used locations.
 
-Signing refresh Shortcuts can run while the iPhone is locked. Open GPS once while
-unlocked after updating so it can migrate the saved setup, Apple session, and
-prepared profile. After a restart, unlock the phone once before automations run.
-Keep LocalDevVPN on and configure the Shortcuts automation to Run Immediately.
-Renewal secrets remain in the device-local Keychain using Apple's
-[background-accessible protection](https://developer.apple.com/documentation/security/ksecattraccessibleafterfirstunlockthisdeviceonly).
+<img src="docs/images/choose-a-location.svg" width="400" alt="Illustration of choosing a location by searching, tapping the map, or entering coordinates."> <img src="docs/images/set-and-reset.svg" width="400" alt="Illustration of Set switching to a simulated location and Reset returning to the phone’s actual location.">
 
-Refresh restores GPS's same App ID if it is missing or expired in Apple's
-registration list, even while the installed profile is still valid. It verifies
-the existing account, team, device, and signing certificate first, and reports
-registration limits without deleting other apps' registrations.
+**Set** applies the location you picked. **Reset** clears it so your iPhone can report its real location again.
 
-Location monitoring uses coarse accuracy during an applied session and reduces
-sampling further in the background or Low Power Mode. Reset verification uses
-more accurate, unfiltered samples for at most 15 seconds, then stops monitoring.
-The background session remains active so the developer connection can keep
-working across app switches. This follows Apple's guidance for
-[power-efficient background location](https://developer.apple.com/documentation/corelocation/cllocationmanager/pauseslocationupdatesautomatically).
-
-Idle tunnels wait for network activity without periodic polling. Automatic
-signing checks are scheduled no earlier than the profile's three-day renewal
-window, retaining a 12-hour retry interval when renewal is already due. iOS
-decides when background requests actually run. Battery savings need to be
-measured on an iPhone with an active LocalDevVPN session.
+GPS Rebuilt requires iOS 26.5 or later. After the initial setup, it works through LocalDevVPN without a connected Mac. You can renew the app on your phone before it expires, including through Apple Shortcuts.

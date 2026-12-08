@@ -187,18 +187,7 @@ impl MisagentClient {
         let mut res = self.idevice.read_plist().await?;
         match res.remove("Payload") {
             Some(plist::Value::Array(a)) => {
-                let mut res = Vec::new();
-                for profile in a {
-                    if let Some(profile) = profile.as_data() {
-                        res.push(profile.to_vec());
-                    } else {
-                        warn!("Misagent CopyAll did not return data plists");
-                        return Err(IdeviceError::UnexpectedResponse(
-                            "CopyAll Payload array contains non-data entry".into(),
-                        ));
-                    }
-                }
-                Ok(res)
+                decode_profiles(a)
             }
             _ => {
                 warn!("Did not get a payload of provisioning profiles as an array");
@@ -207,5 +196,47 @@ impl MisagentClient {
                 ))
             }
         }
+    }
+}
+
+fn decode_profiles(profiles: Vec<plist::Value>) -> Result<Vec<Vec<u8>>, IdeviceError> {
+    let mut result = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        if let Some(data) = profile.into_data() {
+            result.push(data);
+        } else {
+            warn!("Misagent CopyAll did not return data plists");
+            return Err(IdeviceError::UnexpectedResponse(
+                "CopyAll Payload array contains non-data entry".into(),
+            ));
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_profiles;
+
+    #[test]
+    fn copy_all_decodes_multiple_profiles_without_changing_bytes() {
+        let expected = vec![vec![1, 2, 3], vec![4; 128], vec![5, 6]];
+        let values = expected
+            .iter()
+            .cloned()
+            .map(plist::Value::Data)
+            .collect();
+
+        assert_eq!(decode_profiles(values).unwrap(), expected);
+    }
+
+    #[test]
+    fn copy_all_rejects_non_data_entries() {
+        let values = vec![
+            plist::Value::Data(vec![1, 2, 3]),
+            plist::Value::String("malformed profile".into()),
+        ];
+
+        assert!(decode_profiles(values).is_err());
     }
 }

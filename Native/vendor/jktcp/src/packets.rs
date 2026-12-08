@@ -644,15 +644,12 @@ impl TcpPacket {
             sum += packet.len() as u32;
         }
 
-        // Create a copy of the packet with checksum field zeroed out
-        let mut packet_copy = packet.to_vec();
-        if packet_copy.len() >= 18 {
-            packet_copy[16] = 0;
-            packet_copy[17] = 0;
-        }
-
-        // Sum all 16-bit words in the packet
-        for chunk in packet_copy.chunks(2) {
+        // Sum all 16-bit words in place, treating the checksum field as zero.
+        // Avoid cloning the whole segment for every outgoing packet.
+        for (index, chunk) in packet.chunks(2).enumerate() {
+            if index == 8 {
+                continue;
+            }
             let word = if chunk.len() == 2 {
                 u16::from_be_bytes([chunk[0], chunk[1]])
             } else {
@@ -918,5 +915,83 @@ mod tests {
 
         let t1 = TcpPacket::parse(&b1);
         println!("{t1:#?}");
+        assert_eq!(t1.unwrap().payload, [1, 2, 3, 4, 5]);
+    }
+
+    fn assert_tcp_checksum_valid(pseudo_header: &[u8], tcp_segment: &[u8]) {
+        // Independent RFC 793/1071 verification over the pseudo-header and the
+        // completed TCP segment (including its checksum), with odd-byte pad.
+        let mut bytes = pseudo_header.to_vec();
+        bytes.extend_from_slice(tcp_segment);
+        let mut sum = 0u64;
+        for word in bytes.chunks(2) {
+            sum += u16::from_be_bytes([word[0], *word.get(1).unwrap_or(&0)]) as u64;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        assert_eq!(sum as u16, 0xFFFF);
+    }
+
+    fn checksum_test_flags() -> TcpFlags {
+        TcpFlags {
+            urg: false,
+            ack: true,
+            psh: true,
+            rst: false,
+            syn: false,
+            fin: false,
+        }
+    }
+
+    #[test]
+    fn tcp_checksum_ipv4_options_and_odd_payload() {
+        let source = Ipv4Addr::new(192, 0, 2, 1);
+        let destination = Ipv4Addr::new(198, 51, 100, 9);
+        let segment = TcpPacket::create(
+            IpAddr::V4(source),
+            IpAddr::V4(destination),
+            12345,
+            443,
+            0x1234_5678,
+            0x8765_4321,
+            checksum_test_flags(),
+            4096,
+            &[2, 4, 5],
+            &[1, 2, 3, 4, 5],
+        );
+        let mut pseudo = Vec::from(source.octets());
+        pseudo.extend_from_slice(&destination.octets());
+        pseudo.extend_from_slice(&[0, 6]);
+        pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+        assert_tcp_checksum_valid(&pseudo, &segment);
+        // Fixed checksum independently computed from the RFC pseudo-header
+        // and this literal segment layout. This catches changes shared by the
+        // packet builder and the verifier above.
+        assert_eq!(&segment[16..18], &[0x2e, 0x53]);
+    }
+
+    #[test]
+    fn tcp_checksum_ipv6_options_and_odd_payload() {
+        let source = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1);
+        let destination = Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 9);
+        let segment = TcpPacket::create(
+            IpAddr::V6(source),
+            IpAddr::V6(destination),
+            12345,
+            443,
+            0x1234_5678,
+            0x8765_4321,
+            checksum_test_flags(),
+            4096,
+            &[2, 4, 5],
+            &[1, 2, 3, 4, 5],
+        );
+        let mut pseudo = Vec::from(source.octets());
+        pseudo.extend_from_slice(&destination.octets());
+        pseudo.extend_from_slice(&(segment.len() as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 6]);
+        assert_tcp_checksum_valid(&pseudo, &segment);
+        assert_eq!(&segment[16..18], &[0xbf, 0x12]);
     }
 }

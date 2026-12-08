@@ -52,7 +52,7 @@ esac
 
 export SDKROOT
 SDKROOT=$(xcrun --sdk "$sdk" --show-sdk-path)
-export IPHONEOS_DEPLOYMENT_TARGET=17.4
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.5}"
 "$cargo_bin" build --locked --release --target "$target" --manifest-path "$native_dir/Cargo.toml"
 mkdir -p "$output_dir"
 # Preserve the archive's timestamp on a no-op build so Xcode can skip relinking.

@@ -25,7 +25,9 @@ jobs:
       - name: Test Swift core
         run: swift test
       - name: Select validated Rust toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/gps-cargo-target" >> "$GITHUB_ENV"
       - name: Check native formatting
         run: cargo +1.98.1 fmt --manifest-path Native/Cargo.toml --check
       - name: Test native library

@@ -162,25 +162,26 @@ struct AppAccessView: View {
     }
 
     private var diagnosticsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let diagnosticText = model.diagnosticText
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Diagnostics", systemImage: "waveform.path.ecg.rectangle")
                     .font(.headline)
                 Spacer()
-                if !model.diagnosticText.isEmpty {
-                    ShareLink(item: model.diagnosticText) {
+                if !diagnosticText.isEmpty {
+                    ShareLink(item: diagnosticText) {
                         Label("Share", systemImage: "square.and.arrow.up")
                             .font(.subheadline)
                     }
                 }
             }
 
-            if model.diagnosticText.isEmpty {
+            if diagnosticText.isEmpty {
                 Text("Connection and command details will appear here.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
-                Text(model.diagnosticText)
+                Text(diagnosticText)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)

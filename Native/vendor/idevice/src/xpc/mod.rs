@@ -283,7 +283,7 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
         )
         .encode(transfer_id)?;
         self.h2_client.send(preamble, stream_id).await?;
-        self.h2_client.send(data.to_vec(), stream_id).await?;
+        self.h2_client.send_borrowed(data, stream_id).await?;
         self.h2_client
             .send_end_stream(Vec::new(), stream_id)
             .await?;

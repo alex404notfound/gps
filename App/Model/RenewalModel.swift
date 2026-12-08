@@ -6,6 +6,7 @@ import SideSign
 @MainActor @Observable
 final class RenewalModel {
     static let shared = RenewalModel()
+    private typealias PreparedProfile = (data: Data, profile: RenewalProfile)
 
     var enabled: Bool {
         didSet {
@@ -27,7 +28,10 @@ final class RenewalModel {
 
     @ObservationIgnored private var verificationContinuation: CheckedContinuation<TwoFactorResponse, Never>?
     @ObservationIgnored private let pending = PendingRenewalStore()
-    @ObservationIgnored private var lastAutomaticAttempt: Date?
+    @ObservationIgnored private var reloadRequest: (
+        id: UUID, revision: Int, task: Task<(Bool, Bool), Never>
+    )?
+    @ObservationIgnored private var stateRevision = 0
     @ObservationIgnored private var lastOutcome = "not attempted"
     // A signed bundle cannot replace its embedded profile while this process is
     // running. Cache both success and failure so UI reads never repeat disk I/O.
@@ -50,8 +54,27 @@ final class RenewalModel {
     func reload() async {
         // Reading also migrates legacy Keychain accessibility. Do this whenever
         // GPS opens, even if renewal is disabled or the profile is not due yet.
-        isSignedIn = await RenewalAppleAccount.shared.hasSession
-        hasPreparedProfile = (try? pending.load()) != nil
+        let request: (id: UUID, revision: Int, task: Task<(Bool, Bool), Never>)
+        if let existing = reloadRequest, existing.revision == stateRevision {
+            request = existing
+        } else {
+            let store = pending
+            let task = Task {
+                async let signedIn = RenewalAppleAccount.shared.hasSession
+                let prepared = await Task.detached(priority: .utility) {
+                    store.containsProfile()
+                }.value
+                return (await signedIn, prepared)
+            }
+            request = (UUID(), stateRevision, task)
+            reloadRequest = request
+        }
+        let (signedIn, prepared) = await request.task.value
+        guard reloadRequest?.id == request.id else { return }
+        reloadRequest = nil
+        guard request.revision == stateRevision else { return }
+        isSignedIn = signedIn
+        hasPreparedProfile = prepared
     }
 
     func signIn(email: String, password: String) async -> Bool {
@@ -65,6 +88,8 @@ final class RenewalModel {
             }
             try Task.checkCancellation()
             isSignedIn = true
+            stateRevision &+= 1
+            clearAutomaticAttempt()
             enabled = true
             status = "Signed in. Tap Refresh now to verify renewal on this iPhone."
             recordOutcome("signed in")
@@ -72,7 +97,7 @@ final class RenewalModel {
             return true
         } catch {
             status = error.localizedDescription
-            recordOutcome("sign-in failed")
+            recordOutcome("sign-in failed", error: error)
             return false
         }
     }
@@ -98,6 +123,8 @@ final class RenewalModel {
 
     func signOut() async {
         guard !isBusy else { return }
+        isBusy = true
+        defer { isBusy = false }
         enabled = false
         answerVerification(.cancel)
         do {
@@ -105,6 +132,8 @@ final class RenewalModel {
             try pending.clear()
             hasPreparedProfile = false
             isSignedIn = false
+            stateRevision &+= 1
+            clearAutomaticAttempt()
             status = "Signed out. The installed GPS profile remains in place."
             recordOutcome("signed out")
         } catch { status = error.localizedDescription }
@@ -117,9 +146,8 @@ final class RenewalModel {
         defer { isBusy = false }
         do {
             let configuration = try configuration()
-            try await prepare(configuration: configuration)
-            try Task.checkCancellation()
-            return try await install(configuration: configuration)
+            let candidate = try await prepare(configuration: configuration)
+            return try await install(configuration: configuration, validatedCandidate: candidate)
         } catch {
             status = error.localizedDescription
             recordOutcome("refresh failed", error: error)
@@ -134,7 +162,7 @@ final class RenewalModel {
         isBusy = true
         defer { isBusy = false }
         do {
-            try await prepare(configuration: configuration())
+            _ = try await prepare(configuration: configuration())
             status = "Profile ready. Keep LocalDevVPN on, turn cellular off if needed, then install the prepared refresh."
             return status
         } catch { status = error.localizedDescription; recordOutcome("prepare failed", error: error); throw error }
@@ -151,13 +179,33 @@ final class RenewalModel {
     func runAutomatically(throttle: Bool) async -> Bool {
         guard enabled, isDue else { return true }
         guard !isBusy else { return false }
-        if throttle, let lastAutomaticAttempt,
-           Date.now.timeIntervalSince(lastAutomaticAttempt) < 6 * 3600 { return true }
-        lastAutomaticAttempt = .now
+        let configuration: SetupConfiguration
+        do { configuration = try self.configuration() }
+        catch {
+            status = error.localizedDescription
+            recordOutcome("refresh failed", error: error)
+            return false
+        }
+        let attemptKey = automaticAttemptKey(configuration: configuration)
+        let persistedAttempt = UserDefaults.standard.object(forKey: "signingRefresh.lastAutomaticAttempt") as? Date
+        let persistedKey = UserDefaults.standard.string(forKey: "signingRefresh.automaticAttemptKey")
+        if persistedKey != attemptKey { clearAutomaticAttempt() }
+        let previousAttempt = persistedKey == attemptKey ? persistedAttempt : nil
+        let currentTime = Date.now
+        if throttle, let previousAttempt,
+           currentTime.timeIntervalSince(previousAttempt) < 6 * 3600 { return true }
+        isBusy = true
+        defer { isBusy = false }
         do {
-            _ = try await refresh(force: false)
+            let stored = try pending.load()
+            UserDefaults.standard.set(currentTime, forKey: "signingRefresh.lastAutomaticAttempt")
+            UserDefaults.standard.set(attemptKey, forKey: "signingRefresh.automaticAttemptKey")
+            let candidate = try await automaticCandidate(stored: stored, configuration: configuration, at: currentTime)
+            _ = try await install(configuration: configuration, validatedCandidate: candidate)
             return true
         } catch {
+            status = error.localizedDescription
+            recordOutcome("refresh failed", error: error)
             if let expiration, expiration.timeIntervalSinceNow < 48 * 3600 {
                 await RenewalScheduler.notifyFailure()
             }
@@ -170,7 +218,7 @@ final class RenewalModel {
         return expiration.timeIntervalSinceNow <= RenewalSchedule.leadTime
     }
 
-    private func prepare(configuration: SetupConfiguration) async throws {
+    private func prepare(configuration: SetupConfiguration, minimumExpiration: Date? = nil) async throws -> PreparedProfile {
         status = "Requesting a new GPS profile from Apple…"
         recordOutcome("prepare started")
         let referenceData = try referenceData()
@@ -178,37 +226,96 @@ final class RenewalModel {
         let data = try await RenewalAppleAccount.shared.fetchProfile(
             referenceData: referenceData, deviceID: configuration.device.identifier)
         try Task.checkCancellation()
-        _ = try RenewalProfile(cmsData: data).validatedCandidate(
+        let profile = try RenewalProfile(cmsData: data).validatedCandidate(
             reference: reference, deviceID: configuration.device.identifier, now: .now,
-            minimumExpiration: verifiedExpiration)
+            minimumExpiration: minimumExpiration ?? verifiedExpiration)
         try pending.save(data)
         hasPreparedProfile = true
+        stateRevision &+= 1
         recordOutcome("profile prepared")
+        return (data, profile)
     }
 
-    private func install(configuration: SetupConfiguration) async throws -> String {
-        guard let data = try pending.load() else { throw RenewalOperationError.noPreparedProfile }
+    private func install(
+        configuration: SetupConfiguration,
+        validatedCandidate: PreparedProfile? = nil
+    ) async throws -> String {
+        let data: Data
+        let profile: RenewalProfile
+        if let validatedCandidate {
+            (data, profile) = validatedCandidate
+            let now = Date.now
+            guard profile.creation <= now, now < profile.expiration else {
+                throw RenewalProfileError.notCurrentlyValid
+            }
+        } else {
+            guard let storedData = try pending.load() else { throw RenewalOperationError.noPreparedProfile }
+            data = storedData
+            profile = try RenewalProfile(cmsData: data).validatedCandidate(
+                reference: referenceProfile(), deviceID: configuration.device.identifier,
+                now: .now, minimumExpiration: verifiedExpiration)
+        }
         let referenceData = try referenceData()
-        let profile = try RenewalProfile(cmsData: data).validatedCandidate(
-            reference: referenceProfile(), deviceID: configuration.device.identifier,
-            now: .now, minimumExpiration: verifiedExpiration)
         try Task.checkCancellation()
         status = "Installing and checking the GPS profile on this iPhone…"
         recordOutcome("install started")
         try await NativeProfileTransport.shared.install(profile: data, configuration: configuration)
         // Native reports success only after iOS accepts and returns the exact profile.
         verifiedExpiration = profile.expiration
+        stateRevision &+= 1
+        clearAutomaticAttempt()
         verifiedAt = .now
         UserDefaults.standard.set(Self.digest(referenceData), forKey: "signingRefresh.referenceHash")
         UserDefaults.standard.set(profile.expiration, forKey: "signingRefresh.expiration")
         UserDefaults.standard.set(verifiedAt, forKey: "signingRefresh.verifiedAt")
         // An optional Keychain cleanup cannot undo iOS's verified installation.
-        try? pending.clear()
-        hasPreparedProfile = (try? pending.load()) != nil
+        do {
+            try pending.clear()
+            hasPreparedProfile = false
+        } catch {
+            hasPreparedProfile = pending.containsProfile()
+        }
         status = "Refreshed. iOS confirmed the installed profile expires \(profile.expiration.formatted(date: .abbreviated, time: .shortened))."
         recordOutcome("installed and verified")
-        RenewalScheduler.schedule()
+        RenewalScheduler.schedule(replacingPending: true)
         return status
+    }
+
+    private func automaticAttemptKey(configuration: SetupConfiguration) -> String {
+        let account: String
+        do { account = (try RenewalCredentials.load())?.email?.lowercased() ?? "no-account" }
+        catch { account = "account-unavailable" }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let setup = (try? encoder.encode(configuration)) ?? Data()
+        let reference = (try? referenceData()) ?? Data()
+        var material = Data(account.utf8)
+        material.append(setup)
+        material.append(reference)
+        return Self.digest(material)
+    }
+
+    private func clearAutomaticAttempt() {
+        UserDefaults.standard.removeObject(forKey: "signingRefresh.lastAutomaticAttempt")
+        UserDefaults.standard.removeObject(forKey: "signingRefresh.automaticAttemptKey")
+    }
+
+    private func automaticCandidate(stored: Data?, configuration: SetupConfiguration, at date: Date) async throws -> PreparedProfile {
+        let minimumExpiration = max(verifiedExpiration ?? .distantPast, date.addingTimeInterval(RenewalSchedule.leadTime))
+        if let data = stored {
+            let reference = try referenceProfile()
+            do {
+                let profile = try RenewalProfile(cmsData: data).validatedCandidate(
+                    reference: reference, deviceID: configuration.device.identifier,
+                    now: date, minimumExpiration: minimumExpiration)
+                return (data, profile)
+            } catch {
+                try? pending.clear()
+                hasPreparedProfile = false
+                stateRevision &+= 1
+            }
+        }
+        return try await prepare(configuration: configuration, minimumExpiration: minimumExpiration)
     }
 
     private func referenceData() throws -> Data {
@@ -221,7 +328,7 @@ final class RenewalModel {
             throw RenewalOperationError.noEmbeddedProfile
         }
         let data = try Data(contentsOf: url)
-        guard data.count <= 2_000_000 else { throw RenewalOperationError.noEmbeddedProfile }
+        guard data.count <= RenewalProfile.maximumCMSSize else { throw RenewalOperationError.noEmbeddedProfile }
         return data
     }
 
@@ -236,6 +343,15 @@ final class RenewalModel {
 
     private static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func failureReason(_ error: Error?) -> String? {
+        switch error {
+        case nil: nil
+        case let error as RenewalAccountError: error.rawValue
+        case let error as AppleSignInResponseError: error.diagnostic
+        case let error?: "\((error as NSError).domain) \((error as NSError).code)"
+        }
     }
 
     private func recordOutcome(_ outcome: String, error: Error? = nil) {
@@ -254,7 +370,7 @@ final class RenewalModel {
                                     automaticEnabled: enabled, signedIn: isSignedIn,
                                     prepared: hasPreparedProfile,
                                     verifiedExpiration: verifiedExpiration, verifiedAt: verifiedAt,
-                                    failureReason: (error as? RenewalAccountError)?.rawValue)
+                                    failureReason: Self.failureReason(error))
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(diagnostic) else { return }
@@ -281,16 +397,18 @@ enum RenewalOperationError: LocalizedError {
     }
 }
 
-private struct PendingRenewalStore {
+private struct PendingRenewalStore: Sendable {
     private let item = BackgroundKeychainItem(
         service: "app.gps.reconstruction.renewal-state", account: "prepared-profile")
 
     func load() throws -> Data? {
-        do {
-            guard let data = try item.load() else { return nil }
-            guard data.count <= 2_000_000 else { throw RenewalOperationError.keychain }
-            return data
-        } catch { throw RenewalOperationError.keychain }
+        do { return try item.load() }
+        catch { throw RenewalOperationError.keychain }
+    }
+
+    func containsProfile() -> Bool {
+        guard let data = try? load() else { return false }
+        return (1...RenewalProfile.maximumCMSSize).contains(data.count)
     }
 
     func save(_ data: Data) throws {

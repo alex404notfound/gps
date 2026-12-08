@@ -9,6 +9,19 @@
 import Foundation
 import GSACryptoKit
 
+public struct DeveloperSignInFailure: Error, Sendable {
+    public enum Step: String, Sendable {
+        case start
+        case passwordCheck
+        case verification
+        case session
+        case developerAccount
+    }
+
+    public let step: Step
+    public let underlyingError: any Error
+}
+
 public extension DeveloperPortal {
 
     func authenticate(appleID unsanitizedAppleID: String,
@@ -60,7 +73,9 @@ public extension DeveloperPortal {
         ]
 
         debugLog("[SideSign] Sending authentication 'init' request...")
-        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData)
+        let initResponse = try await signInStep(.start) {
+            try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData)
+        }
 
         guard let c = initResponse["c"] as? String,
               let salt = initResponse["s"] as? Data,
@@ -123,7 +138,9 @@ public extension DeveloperPortal {
             "u": sanitizedAppleID
         ]
 
-        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData)
+        let completeResponseDictionary = try await signInStep(.passwordCheck) {
+            try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData)
+        }
         debugLog("[SideSign] SRP complete step finished.")
 
         guard let encryptedData = completeResponseDictionary["spd"] as? Data else {
@@ -202,13 +219,15 @@ public extension DeveloperPortal {
         switch authType {
             case "trustedDeviceSecondaryAuth", "trustedDevice", "secondaryAuth", "sms", "voice", "phone":
                 let isTrustedDevice = (authType == "trustedDeviceSecondaryAuth" || authType == "trustedDevice")
-                try await handle2FARequest(
-                    isTrustedDevice: isTrustedDevice,
-                    completeResponseDictionary: completeResponseDictionary,
-                    statusDictionary: statusDictionary,
-                    context: twoFactorAuthContext,
-                    verificationHandler: verificationHandler
-                )
+                try await signInStep(.verification) {
+                    try await handle2FARequest(
+                        isTrustedDevice: isTrustedDevice,
+                        completeResponseDictionary: completeResponseDictionary,
+                        statusDictionary: statusDictionary,
+                        context: twoFactorAuthContext,
+                        verificationHandler: verificationHandler
+                    )
+                }
                 // recur coz we just solved 2FA above and this invocation shouldn't come to this case
                 return try await authenticate(
                     appleID: unsanitizedAppleID, 
@@ -276,7 +295,9 @@ public extension DeveloperPortal {
             "u": dsid
         ]
 
-        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData)
+        let fetchedToken = try await signInStep(.session) {
+            try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData)
+        }
         let session = Session(
             dsid: dsid,
             authToken: fetchedToken.token,
@@ -287,8 +308,21 @@ public extension DeveloperPortal {
             expirationDate: fetchedToken.expirationDate,
             timeToLive: fetchedToken.timeToLive
         )
-        let account = try await fetchAccount(session: session)
+        let account = try await signInStep(.developerAccount) {
+            try await fetchAccount(session: session)
+        }
         return AuthSession(account: account, session: session)
+    }
+
+    private func signInStep<T>(
+        _ step: DeveloperSignInFailure.Step,
+        operation: () async throws -> T
+    ) async throws -> T {
+        do {
+            return try await operation()
+        } catch {
+            throw DeveloperSignInFailure(step: step, underlyingError: error)
+        }
     }
 
     func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData) async throws -> [String: any Sendable] {
@@ -329,13 +363,20 @@ public extension DeveloperPortal {
 
         let httpResponse = response as? HTTPURLResponse
         let statusCode = httpResponse?.statusCode ?? 0
-
+        // Keep Apple's own error codes when it returns a structured response.
+        // Keep the HTTP status if the body is missing or cannot be parsed.
         guard !data.isEmpty else {
             debugLog("[SideSign] Auth endpoint returned 0 bytes (HTTP \(statusCode))")
+            if !(200..<300).contains(statusCode) {
+                throw ServerError.underlyingError(code: statusCode, message: "Apple sign-in HTTP error")
+            }
             throw ServerError.badServerResponse(reason: "Auth endpoint returned empty response (0 bytes)", jsonPayload: "0 bytes")
         }
 
         guard let responseDictionary = parsePlistOrJSON(data) else {
+            if !(200..<300).contains(statusCode) {
+                throw ServerError.underlyingError(code: statusCode, message: "Apple sign-in HTTP error")
+            }
             let rawStr = String(data: data, encoding: .utf8) ?? data.hexEncodedString()
             debugLog("[SideSign] Auth endpoint returned invalid response format: \(rawStr)")
             throw ServerError.invalidResponseFormat(rawPayload: rawStr)

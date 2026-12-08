@@ -54,7 +54,7 @@ final class NativeProfileTransport: @unchecked Sendable {
                 throw GPSError.transport("The iPhone returned too many provisioning profiles.")
             }
             return try encoded.map { value in
-                guard let profile = Data(base64Encoded: value), profile.count <= 2 * 1024 * 1024 else {
+                guard let profile = Data(base64Encoded: value), profile.count <= RenewalProfile.maximumCMSSize else {
                     throw GPSError.transport("The iPhone returned a malformed provisioning profile.")
                 }
                 return profile

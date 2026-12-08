@@ -136,7 +136,7 @@ incorrect peer pins fail before a tunnel or location channel can open. A
 setup with `lockdown.pairingRecord` first tries classic Lockdown on the Device
 IP at port 62078. It pins the device's exact certificate and TLS handshake
 signature, verifies its UDID, runs a Marco/Polo heartbeat, and starts
-CoreDeviceProxy through the trusted Lockdown service. The app's iOS 17.4+
+CoreDeviceProxy through the trusted Lockdown service. The app's Lockdown
 path sends `StartSession` before any unauthenticated value probe and uses
 modern pinned TLS; the vendored general-purpose API retains its legacy
 version probe. A refused, unreachable, or timed-out initial Lockdown TCP dial,

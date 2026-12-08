@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="460" viewBox="0 0 720 460" role="img" aria-labelledby="title description">
+  <title id="title">Set and reset</title>
+  <desc id="description">Set switches the phone from its real location to the chosen simulated location. Reset switches it back.</desc>
+  <defs>
+    <clipPath id="real"><rect x="32" y="102" width="248" height="236" rx="20"/></clipPath>
+    <clipPath id="simulated"><rect x="440" y="102" width="248" height="236" rx="20"/></clipPath>
+  </defs>
+  <rect x="1" y="1" width="718" height="458" rx="28" fill="#f6f8fb" stroke="#dce4ed" stroke-width="2"/>
+  <g font-family="system-ui, sans-serif" fill="#172746">
+    <text x="34" y="68" font-size="36" font-weight="700">Set and reset</text>
+    <g clip-path="url(#real)">
+      <rect x="32" y="102" width="248" height="236" fill="#e8ecdf"/>
+      <path d="M39 133h83v63H39zM190 260h100v85H190z" fill="#c9dfbd"/>
+      <path d="M109 96v250M198 96v250M36 162h258M20 243h273M24 309h274" stroke="#fffdf8" stroke-width="8" fill="none"/>
+      <path d="M23 321l47-63 81-33 52-57 82-37" stroke="#fffdf8" stroke-width="15" fill="none"/>
+      <path d="M23 321l47-63 81-33 52-57 82-37" stroke="#e5cf8f" stroke-width="6" fill="none"/>
+      <circle cx="156" cy="218" r="39" fill="#2261d9" opacity=".12"/>
+      <circle cx="156" cy="218" r="29" fill="none" stroke="#2261d9" stroke-opacity=".3" stroke-width="2"/>
+      <circle cx="156" cy="218" r="13" fill="#2261d9" stroke="#fff" stroke-width="4"/>
+    </g>
+    <g clip-path="url(#simulated)">
+      <rect x="440" y="102" width="248" height="236" fill="#e8ecdf"/>
+      <path d="M430 95h107l-18 39-17 35-19 20-31 20-22 10Z" fill="#b5dce9"/>
+      <path d="M623 102h64v72h-64zM478 282h68v70h-68z" fill="#c9dfbd"/>
+      <path d="M534 96v250M624 96v250M511 164h188M464 222h232M439 289h252" stroke="#fffdf8" stroke-width="8" fill="none"/>
+      <path d="M440 308l51-34 72-24 64-37 65-85" stroke="#fffdf8" stroke-width="15" fill="none"/>
+      <path d="M440 308l51-34 72-24 64-37 65-85" stroke="#e5cf8f" stroke-width="6" fill="none"/>
+      <ellipse cx="564" cy="253" rx="20" ry="6" fill="#496887" opacity=".24"/>
+      <path d="M564 252c-10-11-29-34-29-52a29 29 0 1 1 58 0c0 18-19 41-29 52Z" fill="#2261d9" stroke="#fff" stroke-width="4"/>
+      <circle cx="564" cy="199" r="9" fill="#fff"/>
+    </g>
+    <g fill="none" stroke="#cbd6df">
+      <rect x="32.5" y="102.5" width="247" height="235" rx="19.5"/>
+      <rect x="440.5" y="102.5" width="247" height="235" rx="19.5"/>
+    </g>
+    <g text-anchor="middle" font-size="22" font-weight="650">
+      <text x="156" y="393">Real location</text>
+      <text x="564" y="393">Simulated location</text>
+      <text x="360" y="184" fill="#2261d9">Set</text>
+      <text x="360" y="268" fill="#495d76">Reset</text>
+    </g>
+    <path d="M308 207h104m-13-12 13 12-13 12" stroke="#2261d9" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <path d="M412 289H308m13-12-13 12 13 12" stroke="#61748d" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+</svg>

@@ -1,10 +1,15 @@
 import Foundation
-import CryptoKit
 import SideSign
+import AnisetteKit
 
 enum RenewalAccountError: String, Error, LocalizedError, Sendable {
     case signInRequired
     case authenticationFailed
+    case incorrectCredentials
+    case signInConnectionFailed
+    case signInRateLimited
+    case developerAccountActionRequired
+    case verificationFailed
     case secureStorageUnavailable
     case localAnisetteUnavailable
     case portalUnavailable
@@ -21,11 +26,21 @@ enum RenewalAccountError: String, Error, LocalizedError, Sendable {
         case .signInRequired:
             return "Sign in to the matching Apple development account to renew this app."
         case .authenticationFailed:
-            return "Apple account sign-in did not complete. Check the account and verification code."
+            return "GPS could not finish signing in with Apple. Check developer.apple.com/account in Safari, then try again in GPS."
+        case .incorrectCredentials:
+            return "Apple did not accept this email or password. Use the Apple Account that signed GPS."
+        case .signInConnectionFailed:
+            return "GPS could not reach Apple's sign-in service. Check your connection and try again."
+        case .signInRateLimited:
+            return "Apple is temporarily limiting sign-in or verification attempts. Wait before trying again."
+        case .developerAccountActionRequired:
+            return "Apple needs you to review your account. Open developer.apple.com/account in Safari, then return to GPS."
+        case .verificationFailed:
+            return "Apple's verification step could not be completed. Start sign-in again and enter a code when GPS asks for one."
         case .secureStorageUnavailable:
             return "The saved renewal account is unavailable. Open GPS once while unlocked after updating, and unlock once after each restart."
         case .localAnisetteUnavailable:
-            return "The on-device Apple sign-in support files are not ready."
+            return "GPS could not set up this iPhone with Apple's sign-in service. Check your connection and try again."
         case .portalUnavailable:
             return "Apple's developer service did not complete the renewal. Try again later."
         case .wrongApp:
@@ -44,6 +59,78 @@ enum RenewalAccountError: String, Error, LocalizedError, Sendable {
             return "Apple returned a profile without a later expiration date."
         }
     }
+}
+
+struct AppleSignInResponseError: LocalizedError {
+    let step: DeveloperSignInFailure.Step?
+    let detail: String
+
+    /// Fixed step names and numeric codes only, safe for the local status file.
+    var diagnostic: String { "\(step?.rawValue ?? "exchange"): \(detail)" }
+
+    var errorDescription: String? {
+        let action = switch step {
+        case .start: "starting sign-in"
+        case .passwordCheck: "checking sign-in with Apple"
+        case .verification: "requesting or verifying a code"
+        case .session: "opening the Apple session"
+        case .developerAccount: "loading the Apple Developer account"
+        case nil: "completing the sign-in exchange"
+        }
+        return "GPS stopped while \(action) (\(detail))."
+    }
+}
+
+private func renewalSignInError(_ error: any Error) -> any Error {
+    let failure = error as? DeveloperSignInFailure
+    let underlying = failure?.underlyingError ?? error
+    // Report fixed descriptions, protocol field names, and numeric codes.
+    // Never display Apple's raw responses or account data.
+    let detail: String
+    switch underlying {
+    case is CancellationError, DeveloperPortalError.userCancelled:
+        return CancellationError()
+    case DeveloperPortalError.incorrectCredentials:
+        return RenewalAccountError.incorrectCredentials
+    case DeveloperPortalError.accountRepairRequired, DeveloperPortalError.appSpecificPasswordRequired:
+        return RenewalAccountError.developerAccountActionRequired
+    case DeveloperPortalError.tooManyAttempts:
+        return RenewalAccountError.signInRateLimited
+    case DeveloperPortalError.requiresTwoFactorAuthentication, DeveloperPortalError.incorrectVerificationCode,
+         DeveloperPortalError.invalid2FAResponse:
+        return RenewalAccountError.verificationFailed
+    case let error as URLError:
+        return error.code == .cancelled ? CancellationError() : RenewalAccountError.signInConnectionFailed
+    case ServerError.underlyingError(let code, _):
+        switch code {
+        case GrandSlamAuthErrorCodes.tooManyCodesRequested, GrandSlamAuthErrorCodes.tooManyAttempts,
+             GrandSlamAuthErrorCodes.rateLimited:
+            return RenewalAccountError.signInRateLimited
+        default:
+            detail = "Apple code \(code)"
+        }
+    case ServerError.missingKey(let key, _):
+        let publicFields = ["spd", "M2", "adsid", "GsIdmsToken", "sk", "c", "Status", "et"]
+        detail = publicFields.contains(key) ? "missing Apple response field \(key)" : "incomplete Apple response"
+    case ServerError.badServerResponse(let reason, _):
+        switch reason {
+        case "Auth init response missing c/s/i/B parameters":
+            detail = "incomplete initial Apple sign-in response"
+        case "Missing developer account information":
+            detail = "Apple response had no developer account information"
+        default:
+            detail = "unexpected Apple response"
+        }
+    case ServerError.invalidResponseFormat:
+        detail = "unreadable Apple response"
+    case DeveloperPortalError.authenticationHandshakeFailed(let reason):
+        detail = reason == "Server verification proof (M2) mismatch"
+            ? "Apple's sign-in proof did not match"
+            : "sign-in exchange failed"
+    default:
+        detail = "error \((underlying as NSError).code)"
+    }
+    return AppleSignInResponseError(step: failure?.step, detail: detail)
 }
 
 private final class AppleRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -73,11 +160,22 @@ actor RenewalAppleAccount {
     static let shared = RenewalAppleAccount()
 
     private static let xcodeVersion = "27.0 (27A266a)"
-    // Apple Music Android arm64 libraries from the verified Apple-signed APK.
-    private static let adiSHA256 = [
-        "libCoreADI.so": "9d5b557cf3faf88c34c394ab2cd7fc1a3b4acf3aed51f28cd0bc093858107c22",
-        "libstoreservicescore.so": "bd335e6963ba5ae2f5babca613435ad56d2660a9aee37df35f876c458d105ce4"
-    ]
+
+    // Apple stopped completing device provisioning for the Android ADI libraries
+    // GPS ran on the iPhone (HTTP 401 at finishMachineProvisioning, December 2026).
+    // SideStore's Mac-backed anisette v3 server runs ADI on a real Mac instead. The
+    // iPhone still exchanges provisioning messages and signs in with Apple directly;
+    // the server receives the device identifier and provisioning data, never the
+    // Apple Account password or session.
+    private static let anisetteServer = URL(string: "https://new.ani.sidestore.io")!
+    // Apple's sign-in edge returns HTTP 503 for "macOS;" since November 2026, and
+    // the server's default 10.12.6 identity gets -22410. SideStore users confirmed
+    // this identity with Mac-backed servers.
+    private static let clientInfo = "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+    private static let userAgent = "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
+    /// Provisioning is bound to the server and identity it was created with.
+    private static let anisetteIdentity = "\(anisetteServer.absoluteString) \(clientInfo)"
+
     private let portal: DeveloperPortal
     private var sessionGeneration = 0
 
@@ -116,11 +214,17 @@ actor RenewalAppleAccount {
         let generation = sessionGeneration
 
         var state = try RenewalCredentials.load() ?? RenewalCredentialState()
-        let (anisette, updatedState) = try await freshAnisette(for: state)
-        guard generation == sessionGeneration else { throw CancellationError() }
-        try Task.checkCancellation()
-        state = updatedState
-        try RenewalCredentials.save(state)
+
+        let anisette: AnisetteData
+        do {
+            let (data, updatedState) = try await freshAnisette(for: state)
+            try checkGeneration(generation)
+            state = updatedState
+            try RenewalCredentials.save(state)
+            anisette = data
+        } catch let error as AnisetteSetupError {
+            throw AppleSignInResponseError(step: .start, detail: "device setup: \(error.detail)")
+        }
 
         let authenticated: AuthSession
         do {
@@ -132,10 +236,8 @@ actor RenewalAppleAccount {
                 accountRepairHandler: { _, _ in .cancel },
                 verificationHandler: verification
             )
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
-            throw RenewalAccountError.authenticationFailed
+            throw renewalSignInError(error)
         }
 
         guard generation == sessionGeneration else { throw CancellationError() }
@@ -166,10 +268,16 @@ actor RenewalAppleAccount {
         guard let saved = state.authSession, saved.session.isValid else {
             throw RenewalAccountError.signInRequired
         }
-        let (anisette, updatedState) = try await freshAnisette(for: state)
+        let anisette: AnisetteData
+        do {
+            let (data, updatedState) = try await freshAnisette(for: state)
+            anisette = data
+            state = updatedState
+        } catch is AnisetteSetupError {
+            throw RenewalAccountError.localAnisetteUnavailable
+        }
         guard generation == sessionGeneration else { throw CancellationError() }
         try Task.checkCancellation()
-        state = updatedState
 
         let old = saved.session
         let session = Session(
@@ -302,36 +410,58 @@ actor RenewalAppleAccount {
             throw RenewalAccountError.localAnisetteUnavailable
         }
         let base = support.appendingPathComponent("GPSRenewal", isDirectory: true)
-        let libs = base.appendingPathComponent("ADI", isDirectory: true)
-        let provisioning = base.appendingPathComponent("provisioning", isDirectory: true)
-        guard AnisetteDataManager.validateLibrariesExist(at: libs) else {
-            throw RenewalAccountError.localAnisetteUnavailable
+        let manager = AnisetteDataManager(mode: .remote(server: Self.anisetteServer), baseDirectory: base)
+        // Apple ties provisioning to the ADI host and client identity that created
+        // it, so provisioning from an earlier setup cannot be reused.
+        var current = state
+        if current.anisetteIdentity != Self.anisetteIdentity {
+            current.anisetteIdentifier = UUID()
+            current.anisetteProvisioning = nil
         }
-        for (name, expectedHash) in Self.adiSHA256 {
-            let file = libs.appendingPathComponent(name, isDirectory: false)
-            guard let bytes = try? Data(contentsOf: file, options: .mappedIfSafe),
-                  SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == expectedHash else {
-                throw RenewalAccountError.localAnisetteUnavailable
-            }
-        }
-        let manager = AnisetteDataManager(
-            mode: .localODA(libsDir: libs, provisioningDir: provisioning),
-            baseDirectory: base
-        )
         do {
+            var headers = AnisetteRequestHeaders()
+            headers.clientInfo = Self.clientInfo
+            headers.userAgent = Self.userAgent
             let result = try await manager.fetchAnisetteData(
-                identifier: state.anisetteIdentifier,
-                existingAdiBlob: state.anisetteProvisioning
+                identifier: current.anisetteIdentifier,
+                existingAdiBlob: current.anisetteProvisioning,
+                headers: headers
             )
-            var updated = state
+            var updated = current
             if let newProvisioning = result.newAdiBlob {
                 updated.anisetteProvisioning = newProvisioning
+            }
+            if updated.anisetteProvisioning != nil {
+                updated.anisetteIdentity = Self.anisetteIdentity
             }
             return (result.data, updated)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            throw RenewalAccountError.localAnisetteUnavailable
+            throw AnisetteSetupError(error)
+        }
+    }
+}
+
+/// A provisioning failure, described with fixed text and numeric codes only.
+private struct AnisetteSetupError: Error {
+    let detail: String
+
+    init(_ error: any Error) {
+        detail = switch error {
+        case AnisetteKit.AnisetteError.httpError(_, let message): message
+        case AnisetteKit.AnisetteError.adiError(let code, _): "ADI code \(code)"
+        case AnisetteKit.AnisetteError.invalidResponse(let reason): reason
+        case AnisetteKit.AnisetteError.readFailure: "provisioning data unreadable"
+        case AnisetteKit.AnisetteError.loaderFailed: "library loader failed"
+        case AnisetteKit.AnisetteError.symbolMissing: "library symbol missing"
+        case AnisetteKit.AnisetteError.librariesNotFound: "libraries missing"
+        case AnisetteKit.AnisetteError.invalidArgument: "invalid argument"
+        case SideSign.AnisetteError.badServerResponse(let status, _): "anisette server status \(status)"
+        case SideSign.AnisetteError.invalidAnisetteData: "anisette server data invalid"
+        case SideSign.AnisetteError.invalidURL: "anisette server URL invalid"
+        case let error as URLError: "network \(error.code.rawValue)"
+        default: "\((error as NSError).domain) \((error as NSError).code)"
         }
     }
 }

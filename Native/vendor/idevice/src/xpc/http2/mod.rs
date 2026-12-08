@@ -117,6 +117,16 @@ impl<R: ReadWrite> Http2Client<R> {
     }
 
     pub async fn send(&mut self, payload: Vec<u8>, stream_id: u32) -> Result<(), IdeviceError> {
+        self.send_inner(&payload, stream_id, false).await
+    }
+
+    /// Sends a borrowed payload without first copying the complete payload into
+    /// an owned vector. Individual HTTP/2 frames are still encoded separately.
+    pub async fn send_borrowed(
+        &mut self,
+        payload: &[u8],
+        stream_id: u32,
+    ) -> Result<(), IdeviceError> {
         self.send_inner(payload, stream_id, false).await
     }
 
@@ -131,12 +141,12 @@ impl<R: ReadWrite> Http2Client<R> {
         stream_id: u32,
     ) -> Result<(), IdeviceError> {
         self.finished_file_transfer_streams.insert(stream_id);
-        self.send_inner(payload, stream_id, true).await
+        self.send_inner(&payload, stream_id, true).await
     }
 
     async fn send_inner(
         &mut self,
-        payload: Vec<u8>,
+        payload: &[u8],
         stream_id: u32,
         end_stream: bool,
     ) -> Result<(), IdeviceError> {
@@ -315,5 +325,69 @@ impl<R: ReadWrite> Http2Client<R> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn borrowed_large_transfer_preserves_bytes_and_end_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, mut server_io) = tokio::io::duplex(256 * 1024);
+        let mut client = Http2Client::new(client_io).await.unwrap();
+        let mut preface = [0u8; HTTP2_MAGIC.len()];
+        server_io.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, HTTP2_MAGIC);
+
+        let settings = frame::SettingsFrame {
+            settings: vec![Setting::InitialWindowSize(16_384)],
+            stream_id: 0,
+            flags: 0,
+        }
+        .serialize();
+        server_io.write_all(&settings).await.unwrap();
+        client.pump().await.unwrap();
+        client.open_stream(7).await.unwrap();
+
+        let expected: Vec<u8> = (0..42_123).map(|i| (i % 251) as u8).collect();
+        let send_expected = expected.clone();
+        let sending = tokio::spawn(async move {
+            client.send_borrowed(&send_expected, 7).await.unwrap();
+            client.send_end_stream(Vec::new(), 7).await.unwrap();
+        });
+
+        let mut received = Vec::new();
+        let mut ended = false;
+        while !ended {
+            let mut header = [0u8; 9];
+            server_io.read_exact(&mut header).await.unwrap();
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            let mut body = vec![0; len];
+            server_io.read_exact(&mut body).await.unwrap();
+            if header[3] == 0x00 {
+                assert_eq!(
+                    u32::from_be_bytes([header[5], header[6], header[7], header[8]]),
+                    7
+                );
+                ended = header[4] & 0x01 != 0;
+                if ended {
+                    assert_eq!(len, 0, "END_STREAM must be sent on an empty DATA frame");
+                }
+                received.extend_from_slice(&body);
+                if received.len() < expected.len() && !ended && !body.is_empty() {
+                    let update = frame::WindowUpdateFrame {
+                        increment_size: body.len() as u32,
+                        stream_id: 7,
+                    }
+                    .serialize();
+                    server_io.write_all(&update).await.unwrap();
+                }
+            }
+        }
+        sending.await.unwrap();
+        assert_eq!(received, expected);
     }
 }

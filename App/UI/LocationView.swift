@@ -15,7 +15,7 @@ struct LocationView: View {
 
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                LazyVStack(alignment: .leading, spacing: 20) {
                     connectionBanner
                     searchCard(searchQuery: $model.searchQuery)
                     mapCard
@@ -258,7 +258,7 @@ struct LocationView: View {
             }
 
             Button {
-                model.saveFavorite()
+                Task { await model.saveFavorite() }
             } label: {
                 Label("Save to favorites", systemImage: "star")
             }
@@ -330,9 +330,32 @@ struct LocationView: View {
     }
 
     private var savedPlacesCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 12) {
+            if model.needsPlaceRecovery {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Saved places need recovery", systemImage: "exclamationmark.triangle.fill")
+                        .font(.headline)
+                    Text("The current file is protected. Move it aside as a backup and start a new saved places list to enable saving again.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button("Keep a backup and start fresh") {
+                        Task { await model.recoverSavedPlaces() }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(14)
+                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+            }
+            if let recoveryURL = model.placeRecoveryURL {
+                ShareLink(item: recoveryURL) {
+                    Label("Share saved places backup", systemImage: "square.and.arrow.up")
+                }
+                .font(.subheadline)
+            }
             sectionTitle("Favorites", systemImage: "star.fill")
-            if model.favorites.isEmpty {
+            if model.isLoadingPlaces {
+                ProgressView("Loading saved places…")
+            } else if model.favorites.isEmpty {
                 Text("Save a selected place to find it here.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -341,7 +364,7 @@ struct LocationView: View {
                     HStack(spacing: 10) {
                         savedPlaceButton(place)
                         Button {
-                            model.deleteFavorite(place.id)
+                            Task { await model.deleteFavorite(place.id) }
                         } label: {
                             Image(systemName: "trash")
                                 .foregroundStyle(.secondary)
@@ -368,7 +391,6 @@ struct LocationView: View {
     private func savedPlaceButton(_ place: SavedPlace) -> some View {
         Button {
             model.select(place)
-            focus(on: place.coordinate)
             syncCoordinateFields()
             coordinateError = nil
         } label: {
@@ -452,7 +474,6 @@ struct LocationView: View {
 
     private func choose(_ result: SearchResult) {
         model.select(result)
-        focus(on: result.coordinate)
         syncCoordinateFields()
         coordinateError = nil
     }

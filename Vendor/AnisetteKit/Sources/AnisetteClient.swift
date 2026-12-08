@@ -355,6 +355,16 @@ extension AnisetteClient {
         return req
     }
 
+    /// Apple's numeric status code from a provisioning response, if present.
+    private static func appleStatusSuffix(_ data: Data) -> String {
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return " (unreadable response)"
+        }
+        let response = plist["Response"] as? [String: Any] ?? plist
+        guard let status = response["Status"] as? [String: Any], let code = status["ec"] else { return "" }
+        return " (Apple code \(code))"
+    }
+
     private func fetchSpim(startURL: URL, identifier: UUID, routingInfo: String? = nil, headers customHeaders: AnisetteRequestHeaders? = nil) async throws -> (spim: Data, routingInfo: String?) {
         var req = createRequest(url: startURL, identifier: identifier, httpMethod: "POST", routingInfo: routingInfo, headers: customHeaders)
         req.httpBody = try? PropertyListSerialization.data(fromPropertyList: ["Header": [:], "Request": [:]] as [String: Any], format: .xml, options: 0)
@@ -367,7 +377,7 @@ extension AnisetteClient {
               let spimString = response["spim"] as? String,
               let spimData = Data(base64Encoded: spimString) else {
             debugLog("[AnisetteKit] fetchSpim ERROR: plist keys: \((try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any])?.keys.joined(separator: ", ") ?? "?")")
-            throw AnisetteError.invalidResponse(reason: "Failed to parse spim from Apple response")
+            throw AnisetteError.invalidResponse(reason: "Failed to parse spim from Apple response" + Self.appleStatusSuffix(data))
         }
         verboseLog("[AnisetteKit] fetchSpim got spim (\(spimData.count) bytes)")
         return (spimData, discoveredRinfo)
@@ -388,7 +398,7 @@ extension AnisetteClient {
               let ptm = Data(base64Encoded: ptmString),
               let tk = Data(base64Encoded: tkString) else {
             debugLog("[AnisetteKit] fetchPtmTk ERROR: plist keys: \((try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any])?.keys.joined(separator: ", ") ?? "?")")
-            throw AnisetteError.invalidResponse(reason: "Failed to parse ptm/tk from Apple response")
+            throw AnisetteError.invalidResponse(reason: "Failed to parse ptm/tk from Apple response" + Self.appleStatusSuffix(data))
         }
         verboseLog("[AnisetteKit] fetchPtmTk got ptm (\(ptm.count) bytes), tk (\(tk.count) bytes)")
         return (ptm, tk, discoveredRinfo)

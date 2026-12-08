@@ -5,7 +5,11 @@
 //! session: dropping the channel after `set` can end location simulation.
 
 use std::ffi::{CStr, CString, c_char};
+use std::future::Future;
+use std::io::{PipeReader, pipe};
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
+use std::os::fd::IntoRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Mutex;
@@ -48,6 +52,16 @@ const MAX_LOCKDOWN_RECORD_BYTES: usize = 32 * 1024;
 const PROFILE_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_COPIED_PROFILES: usize = 64;
 const MAX_COPIED_PROFILE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn with_stage_timeout<T>(
+    duration: Duration,
+    timeout_message: &'static str,
+    future: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(duration, future)
+        .await
+        .map_err(|_| timeout_message.to_string())?
+}
 
 #[derive(Deserialize)]
 struct SetupEnvelope {
@@ -313,6 +327,8 @@ pub struct GPSNativeSession {
     sender: UnboundedSender<Command>,
     worker: Mutex<Option<JoinHandle<()>>>,
     finished: mpsc::Receiver<()>,
+    terminal_failure: Mutex<mpsc::Receiver<String>>,
+    exit_reader: Option<PipeReader>,
 }
 
 struct WorkerCompletion(SyncSender<()>);
@@ -686,44 +702,84 @@ async fn establish(
     String,
 > {
     let expected_udid = setup.expected_udid.clone();
-    let (mut adapter, rsd_port, mut handshake, lockdown, heartbeat) =
-        establish_authenticated_rsd(setup).await?;
+    // Pairing, the initial RSD handshake, and service discovery have a short
+    // bound even when image assets were supplied by the caller.
+    let (mut adapter, rsd_port, mut handshake, lockdown, heartbeat) = with_stage_timeout(
+        CONNECT_TIMEOUT,
+        "connection or initial RSD handshake timed out",
+        establish_authenticated_rsd(setup),
+    )
+    .await?;
     if let Some(directory) = assets_directory {
-        if ensure_developer_image(&mut adapter, &mut handshake, directory).await? {
+        // Checking whether the image is already mounted is connection setup,
+        // so keep it under the short connection deadline.
+        let installed = with_stage_timeout(
+            CONNECT_TIMEOUT,
+            "developer image status check timed out",
+            developer_image_installed(&mut adapter, &mut handshake),
+        )
+        .await?;
+        let mounted = if installed {
+            false
+        } else {
+            // The longer allowance is reserved for loading and mounting an
+            // image that is actually needed.
+            with_stage_timeout(
+                PREPARATION_TIMEOUT,
+                "developer image installation timed out",
+                install_developer_image(&mut adapter, &mut handshake, directory),
+            )
+            .await?;
+            true
+        };
+        if mounted {
             // The first RSD handshake captured its service table before the
             // developer image mounted. Refresh it to discover DVT's newly
             // advertised port. Briefly wait only for service publication;
             // handshake and device-identity errors fail immediately.
-            handshake = refresh_rsd_for_dvt(&mut adapter, rsd_port, &expected_udid).await?;
+            handshake = with_stage_timeout(
+                CONNECT_TIMEOUT,
+                "post-image RSD service discovery timed out",
+                refresh_rsd_for_dvt(&mut adapter, rsd_port, &expected_udid),
+            )
+            .await?;
         }
     }
-    let mut server: RemoteServerClient<Box<dyn ReadWrite>> = handshake
-        .connect(&mut adapter)
-        .await
-        .map_err(|e| format!("DVT service socket: {}", describe_device_error(&e)))?;
-    server
-        .read_message(0)
-        .await
-        .map_err(|e| format!("DVT greeting: {}", describe_device_error(&e)))?;
+    let server: RemoteServerClient<Box<dyn ReadWrite>> =
+        with_stage_timeout(CONNECT_TIMEOUT, "DVT service handshake timed out", async {
+            let mut server: RemoteServerClient<Box<dyn ReadWrite>> = handshake
+                .connect(&mut adapter)
+                .await
+                .map_err(|e| format!("DVT service socket: {}", describe_device_error(&e)))?;
+            server
+                .read_message(0)
+                .await
+                .map_err(|e| format!("DVT greeting: {}", describe_device_error(&e)))?;
+            Ok::<_, String>(server)
+        })
+        .await?;
     Ok((adapter, handshake, server, lockdown, heartbeat))
 }
 
-async fn ensure_developer_image(
+async fn developer_image_installed(
     adapter: &mut idevice::tcp::handle::AdapterHandle,
     handshake: &mut RsdHandshake,
-    directory: &Path,
 ) -> Result<bool, String> {
     let installed = cryptexd::installed_ddi(adapter, handshake)
         .await
         .map_err(|error| format!("developer image status: {}", describe_device_error(&error)))?;
-    if installed.is_some() {
-        return Ok(false);
-    }
+    Ok(installed.is_some())
+}
 
+async fn install_developer_image(
+    adapter: &mut idevice::tcp::handle::AdapterHandle,
+    handshake: &mut RsdHandshake,
+    directory: &Path,
+) -> Result<(), String> {
     let assets = Cryptex1Assets::load(directory)
         .await
         .map_err(|error| format!("developer image assets: {}", describe_device_error(&error)))?;
-    cryptexd::install_ddi(adapter, handshake, &assets)
+    cryptexd::install_ddi_owned(adapter, handshake, assets)
         .await
         .map_err(|error| match &error {
             idevice::IdeviceError::ImageNotMounted => {
@@ -738,7 +794,7 @@ async fn ensure_developer_image(
                 describe_device_error(&error)
             ),
         })?;
-    Ok(true)
+    Ok(())
 }
 
 // Profile management deliberately stops at misagent. It never mounts a
@@ -875,32 +931,16 @@ async fn worker_loop(
     assets_directory: Option<PathBuf>,
     mut receiver: UnboundedReceiver<Command>,
     ready: SyncSender<Result<(), String>>,
+    terminal_failure: SyncSender<String>,
 ) {
-    let connect_timeout = if assets_directory.is_some() {
-        PREPARATION_TIMEOUT
-    } else {
-        CONNECT_TIMEOUT
-    };
-    let (adapter, handshake, mut server, lockdown, heartbeat) = match tokio::time::timeout(
-        connect_timeout,
-        establish(setup, assets_directory.as_deref()),
-    )
-    .await
-    {
-        Ok(Ok(connected)) => connected,
-        Ok(Err(error)) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
-        Err(_) => {
-            let _ = ready.send(Err(if assets_directory.is_some() {
-                "developer connection or image preparation timed out".into()
-            } else {
-                "connection timed out".into()
-            }));
-            return;
-        }
-    };
+    let (adapter, handshake, mut server, lockdown, mut heartbeat) =
+        match establish(setup, assets_directory.as_deref()).await {
+            Ok(connected) => connected,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
     let mut location =
         match tokio::time::timeout(COMMAND_TIMEOUT, LocationSimulationClient::new(&mut server))
             .await
@@ -920,7 +960,23 @@ async fn worker_loop(
         };
     let _ = ready.send(Ok(()));
 
-    while let Some(command) = receiver.recv().await {
+    loop {
+        let command = if let Some(heartbeat) = heartbeat.as_mut() {
+            tokio::select! {
+                command = receiver.recv() => command,
+                changed = heartbeat.failure.changed() => {
+                    if changed.is_ok() {
+                        if let Some(error) = heartbeat.failure() { let _ = terminal_failure.send(error); }
+                    }
+                    break;
+                }
+            }
+        } else {
+            receiver.recv().await
+        };
+        let Some(command) = command else {
+            break;
+        };
         match command {
             Command::Set(latitude, longitude, reply) => {
                 let result = if let Some(error) =
@@ -1009,10 +1065,18 @@ fn connect_native(
     let (sender, receiver) = unbounded_channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+    let (failure_tx, failure_rx) = mpsc::sync_channel(1);
+    let (exit_reader, exit_writer) = match pipe() {
+        Ok(ends) => ends,
+        Err(error) => {
+            return result_code(out_error, Err(format!("worker exit notification: {error}")));
+        }
+    };
+    // Initial setup, image status, optional mount, post-mount discovery, DVT.
     let connect_timeout = if assets_directory.is_some() {
-        PREPARATION_TIMEOUT
+        CONNECT_TIMEOUT * 4 + PREPARATION_TIMEOUT
     } else {
-        CONNECT_TIMEOUT
+        CONNECT_TIMEOUT * 2
     };
     let worker = thread::spawn(move || {
         let _completion = WorkerCompletion(finished_tx);
@@ -1022,7 +1086,15 @@ fn connect_native(
             .build();
         match runtime {
             Ok(runtime) => {
-                runtime.block_on(worker_loop(setup, assets_directory, receiver, ready_tx));
+                runtime.block_on(worker_loop(
+                    setup,
+                    assets_directory,
+                    receiver,
+                    ready_tx,
+                    failure_tx,
+                ));
+                // EOF wakes the app even if the worker finished before Swift registered.
+                drop(exit_writer);
                 runtime.shutdown_timeout(Duration::from_secs(2));
             }
             Err(error) => {
@@ -1038,6 +1110,8 @@ fn connect_native(
                     sender,
                     worker: Mutex::new(Some(worker)),
                     finished: finished_rx,
+                    terminal_failure: Mutex::new(failure_rx),
+                    exit_reader: Some(exit_reader),
                 }))
             };
             0
@@ -1050,6 +1124,44 @@ fn connect_native(
             out_error,
             Err("native connection worker did not respond".into()),
         ),
+    }
+}
+
+/// Transfers the worker-exit descriptor to its sole consumer.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gps_native_take_worker_exit_fd(session: *mut GPSNativeSession) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    session
+        .exit_reader
+        .take()
+        .map_or(-1, IntoRawFd::into_raw_fd)
+}
+
+/// Returns 1 and transfers one terminal worker failure when present, 0 otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn gps_native_poll_failure(
+    session: *mut GPSNativeSession,
+    out_failure: *mut *mut c_char,
+) -> i32 {
+    if !out_failure.is_null() {
+        unsafe { *out_failure = ptr::null_mut() };
+    }
+    if session.is_null() || out_failure.is_null() {
+        return 0;
+    }
+    let handle = unsafe { &*session };
+    let Ok(receiver) = handle.terminal_failure.lock() else {
+        return 0;
+    };
+    match receiver.try_recv() {
+        Ok(message) => {
+            unsafe { *out_failure = CString::new(message.replace('\0', " ")).unwrap().into_raw() };
+            1
+        }
+        Err(_) => 0,
     }
 }
 
@@ -1306,6 +1418,37 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    #[tokio::test(start_paused = true)]
+    async fn stalled_connection_phase_uses_thirty_second_deadline() {
+        let pending = tokio::spawn(with_stage_timeout(
+            CONNECT_TIMEOUT,
+            "connection timed out",
+            std::future::pending::<Result<(), String>>(),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert!(!pending.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(pending.await.unwrap().unwrap_err(), "connection timed out");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn image_install_phase_gets_long_deadline_only_when_required() {
+        let pending = tokio::spawn(with_stage_timeout(
+            PREPARATION_TIMEOUT,
+            "image installation timed out",
+            std::future::pending::<Result<(), String>>(),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(179)).await;
+        assert!(!pending.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            pending.await.unwrap().unwrap_err(),
+            "image installation timed out"
+        );
+    }
+
     /// Run only against a user-authorized USB loopback forward to this phone's
     /// Lockdown port. No location command or private value is printed.
     #[test]
@@ -1399,6 +1542,7 @@ mod tests {
     fn disconnect_waits_for_worker_completion() {
         let (sender, mut receiver) = unbounded_channel();
         let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+        let (_failure_tx, failure_rx) = mpsc::sync_channel(1);
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stopped = Arc::clone(&stopped);
         let worker = thread::spawn(move || {
@@ -1410,9 +1554,45 @@ mod tests {
             sender,
             worker: Mutex::new(Some(worker)),
             finished: finished_rx,
+            terminal_failure: Mutex::new(failure_rx),
+            exit_reader: None,
         });
         gps_native_disconnect(Box::into_raw(session));
         assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn early_worker_exit_remains_observable_after_descriptor_transfer() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+
+        let (exit_reader, exit_writer) = pipe().unwrap();
+        let (sender, _commands) = unbounded_channel();
+        let (_finished, finished_rx) = mpsc::sync_channel(1);
+        let (failure_tx, failure_rx) = mpsc::sync_channel(1);
+        let mut session = GPSNativeSession {
+            sender,
+            worker: Mutex::new(None),
+            finished: finished_rx,
+            terminal_failure: Mutex::new(failure_rx),
+            exit_reader: Some(exit_reader),
+        };
+        failure_tx.send("heartbeat lost".into()).unwrap();
+        drop(exit_writer);
+        let fd = gps_native_take_worker_exit_fd(&mut session);
+        assert!(fd >= 0);
+        assert_eq!(gps_native_take_worker_exit_fd(&mut session), -1);
+        let mut reader = unsafe { PipeReader::from_raw_fd(fd) };
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        let mut message = ptr::null_mut();
+        assert_eq!(gps_native_poll_failure(&mut session, &mut message), 1);
+        assert_eq!(
+            unsafe { CStr::from_ptr(message) }.to_bytes(),
+            b"heartbeat lost"
+        );
+        gps_native_error_free(message);
+        assert_eq!(gps_native_poll_failure(&mut session, &mut message), 0);
     }
 
     #[test]

@@ -3,30 +3,61 @@ import UserNotifications
 
 enum RenewalScheduler {
     static let identifier = "app.gps.reconstruction.signing-refresh"
+    @MainActor private static var scheduleGeneration = 0
 
     static func register() {
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { task in
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
+            // The registration callback runs on the main queue. Submit the
+            // fallback synchronously before the task can expire or work starts.
+            MainActor.assumeIsolated {
+                schedule(replacingPending: true)
+            }
             let lifetime = RenewalBackgroundLifetime(task)
             lifetime.setExpirationHandler()
             let work = Task { @MainActor in
+                guard !Task.isCancelled else {
+                    lifetime.complete(success: false)
+                    return
+                }
                 let success = await RenewalModel.shared.runAutomatically(throttle: false)
-                schedule()
                 lifetime.complete(success: success && !Task.isCancelled)
             }
             lifetime.attach(work)
         }
     }
 
-    @MainActor static func schedule() {
+    @MainActor static func schedule(replacingPending: Bool = false) {
         guard UserDefaults.standard.bool(forKey: "signingRefresh.enabled") else { return }
-        let request = BGAppRefreshTaskRequest(identifier: identifier)
-        request.earliestBeginDate = RenewalSchedule.nextBackgroundRefresh(
+        scheduleGeneration += 1
+        let generation = scheduleGeneration
+        let proposedDate = RenewalSchedule.nextBackgroundRefresh(
             now: .now, expiration: RenewalModel.shared.expiration)
+        if replacingPending {
+            submit(at: proposedDate)
+            return
+        }
         // A daily Shortcut is the user-controlled trigger; iOS chooses BGTask delivery.
+        BGTaskScheduler.shared.getPendingTaskRequests { pending in
+            let current = pending.first(where: { $0.identifier == identifier })
+            let shouldSubmit = current.map {
+                $0.earliestBeginDate.map { proposedDate < $0 } ?? false
+            } ?? true
+            Task { @MainActor in
+                guard generation == scheduleGeneration, shouldSubmit,
+                      UserDefaults.standard.bool(forKey: "signingRefresh.enabled") else { return }
+                submit(at: proposedDate)
+            }
+        }
+    }
+
+    @MainActor private static func submit(at date: Date) {
+        let request = BGAppRefreshTaskRequest(identifier: identifier)
+        request.earliestBeginDate = date
         try? BGTaskScheduler.shared.submit(request)
     }
 
-    static func cancel() {
+    @MainActor static func cancel() {
+        scheduleGeneration += 1
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
     }
@@ -62,7 +93,7 @@ private final class RenewalBackgroundLifetime: @unchecked Sendable {
 
     func attach(_ work: Task<Void, Never>) {
         lock.lock()
-        self.work = work
+        if !finished { self.work = work }
         let shouldCancel = expired
         lock.unlock()
         if shouldCancel { work.cancel() }
@@ -70,11 +101,14 @@ private final class RenewalBackgroundLifetime: @unchecked Sendable {
 
     private func expire() {
         lock.lock()
+        guard !finished else { lock.unlock(); return }
         expired = true
+        finished = true
         let work = work
+        self.work = nil
         lock.unlock()
         work?.cancel()
-        complete(success: false)
+        task.setTaskCompleted(success: false)
     }
 
     func complete(success: Bool) {

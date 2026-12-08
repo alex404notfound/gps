@@ -188,6 +188,95 @@ import Testing
     #expect(resets == 0)
 }
 
+@Test func terminalFailureIsGenerationScopedAndKeepsLastAcceptedLocation() async throws {
+    let transport = TestTransport()
+    let session = LocationSession(transport: transport)
+    let coordinate = Coordinate(latitude: 1, longitude: 2)
+    try await session.connect(configuration: setupFixture())
+    try await session.apply(coordinate)
+    let oldGeneration = await transport.handlerCount - 1
+    try await session.connect(configuration: setupFixture())
+    await transport.emitTerminalFailure(at: oldGeneration, message: "old heartbeat")
+    for _ in 0..<5 { await Task.yield() }
+    let afterOldFailure = await session.snapshot()
+    #expect(afterOldFailure.connection.isConnected)
+
+    let currentGeneration = await transport.handlerCount - 1
+    await transport.emitTerminalFailure(at: currentGeneration, message: "heartbeat lost")
+    for _ in 0..<5 { await Task.yield() }
+    let failed = await session.snapshot()
+    #expect(failed.connection == .failed("heartbeat lost"))
+    #expect(failed.lastApplied == coordinate)
+    #expect(failed.notice?.contains("no reset was confirmed") == true)
+}
+
+@Test func connectUsesItsAttemptSpecificTerminalFailureHandler() async throws {
+    let transport = TestTransport()
+    let session = LocationSession(transport: transport)
+    let (stream, continuation) = AsyncStream<String>.makeStream()
+    try await session.connect(configuration: setupFixture()) { failure in
+        continuation.yield(failure)
+    }
+    let timeout = Task {
+        try? await Task.sleep(for: .seconds(2))
+        continuation.finish()
+    }
+    defer { timeout.cancel() }
+
+    await transport.emitTerminalFailure(at: 0, message: "attempt ended")
+    var iterator = stream.makeAsyncIterator()
+    let event = await iterator.next()
+    #expect(event == "attempt ended")
+    #expect((await session.snapshot()).connection == .failed("attempt ended"))
+}
+
+@Test func terminalFailureWinsOverAnInFlightSetResult() async throws {
+    for shouldFail in [false, true] {
+        let transport = TestTransport()
+        let session = LocationSession(transport: transport)
+        let coordinate = Coordinate(latitude: 3, longitude: 4)
+        try await session.connect(configuration: setupFixture())
+        await transport.holdNextSet(failAfterRelease: shouldFail)
+        let apply = Task { try await session.apply(coordinate) }
+        await transport.waitForHeldSet()
+        await transport.emitTerminalFailure(at: 0, message: "heartbeat lost")
+        for _ in 0..<100 {
+            if !(await session.snapshot()).connection.isConnected { break }
+            await Task.yield()
+        }
+        await transport.releaseSet()
+        if shouldFail {
+            await #expect(throws: GPSError.transport("Test connection interrupted")) { try await apply.value }
+        } else {
+            try await apply.value
+        }
+        let result = await session.snapshot()
+        #expect(result.connection == .failed("heartbeat lost"))
+        #expect(result.notice?.contains("Reconnect to continue") == true)
+        #expect(result.lastApplied == (shouldFail ? nil : coordinate))
+    }
+}
+
+@Test func workerExitDuringConnectCannotPublishAConnectedSession() async throws {
+    let (reported, report) = AsyncStream<Void>.makeStream()
+    let (release, resumeConnect) = AsyncStream<Void>.makeStream()
+    let transport = TestTransport(duringConnect: { handler in
+        handler("worker exited during connect")
+        report.finish()
+        for await _ in release {}
+    })
+    let session = LocationSession(transport: transport)
+    let connect = Task { try await session.connect(configuration: setupFixture()) }
+    for await _ in reported {}
+    let deadline = ContinuousClock.now + .seconds(2)
+    while await session.snapshot().connection == .connecting, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(1))
+    }
+    resumeConnect.finish()
+    await #expect(throws: GPSError.transport("worker exited during connect")) { try await connect.value }
+    #expect(await session.snapshot().connection == .failed("worker exited during connect"))
+}
+
 private func setupFixture() -> SetupConfiguration {
     SetupConfiguration(createdAt: "2026-09-25T00:00:00Z",
         device: .init(identifier: "test-device", name: "Test iPhone"),
@@ -215,19 +304,38 @@ private func lockdownFixture(_ edit: (inout [String: Any]) -> Void = { _ in }) t
 }
 
 private actor TestTransport: LocationTransport {
+    private let duringConnect: (@Sendable (@Sendable (String) -> Void) async -> Void)?
     var setCalls = 0
     var resetCalls = 0
     private var rejectSet = false
+    private var rejectHeldSet = false
     private var rejectReset = false
     private var shouldHold = false
     private var setContinuation: CheckedContinuation<Void, Never>?
     private var enteredContinuation: CheckedContinuation<Void, Never>?
+    private var terminalFailureHandlers: [@Sendable (String) -> Void] = []
 
-    func connect(configuration: SetupConfiguration) async throws { }
+    init(duringConnect: (@Sendable (@Sendable (String) -> Void) async -> Void)? = nil) {
+        self.duringConnect = duringConnect
+    }
+
+    func connect(configuration: SetupConfiguration) async throws {
+        if let duringConnect, let handler = terminalFailureHandlers.last { await duringConnect(handler) }
+    }
     func disconnect() async { }
+    func setTerminalFailureHandler(_ handler: @escaping @Sendable (String) -> Void) async {
+        terminalFailureHandlers.append(handler)
+    }
+    var handlerCount: Int { terminalFailureHandlers.count }
+    func emitTerminalFailure(at index: Int, message: String) {
+        terminalFailureHandlers[index](message)
+    }
     func failNextSet() { rejectSet = true }
     func failNextReset() { rejectReset = true }
-    func holdNextSet() { shouldHold = true }
+    func holdNextSet(failAfterRelease: Bool = false) {
+        shouldHold = true
+        rejectHeldSet = failAfterRelease
+    }
 
     func setLocation(_ coordinate: Coordinate) async throws {
         setCalls += 1
@@ -238,6 +346,10 @@ private actor TestTransport: LocationTransport {
                 setContinuation = continuation
                 enteredContinuation?.resume()
                 enteredContinuation = nil
+            }
+            if rejectHeldSet {
+                rejectHeldSet = false
+                throw GPSError.transport("Test connection interrupted")
             }
         }
     }
