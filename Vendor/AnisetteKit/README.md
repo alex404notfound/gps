@@ -39,18 +39,12 @@ A high-performance, on-device Anisette Data generator and ADI emulation library 
 
 ### `AnisetteClient` & `AnisetteClientProtocol`
 
-#### `init(provisioningDir:clientInfo:provider:libraryDirectoryResolver:) throws`
-* **When to use**: Initializes the client, attaches a provider, and conditionally resolves/validates the `.so` directory via closure for providers that require local binaries.
+#### `init(provisioningDir:clientInfo:userAgent:lookupURL:provider:)`
+* **When to use**: Initializes the client with an injected provider. A provider is required; this snapshot ships no on-device emulator.
 * **Parameters**:
   * `provisioningDir`: Directory `URL` where persistent device provisioning state (`adi.pb`) is saved.
   * `clientInfo`: Apple client identification string (defaults to `AnisetteConstants.defaultClientInfo`).
-  * `provider`: Optional `any AnisetteDataProvider` (defaults to `NativeAnisetteDataProvider` on macOS, `UnicornAnisetteDataProvider` on other platforms).
-  * `libraryDirectoryResolver`: Optional closure returning the directory `URL` containing required `.so` binaries (required when local providers are used).
-
-#### `validateLibrariesExist(at:) -> Bool`
-* **When to use**: Pre-flight validation before initialization to verify `libstoreservicescore.so` and `libCoreADI.so` exist in the specified directory `URL`.
-* **Parameters**:
-  * `directory`: Filesystem `URL` to inspect.
+  * `provider`: The `any AnisetteDataProvider` that performs ADI operations.
 
 #### `getAnisetteData(identifier:storage:headers:) async throws -> (headers: [String: String], newBlob: Data?)`
 * **When to use**: Core entrypoint for Anisette header generation with configurable provisioning storage and request headers.
@@ -64,9 +58,7 @@ A high-performance, on-device Anisette Data generator and ADI emulation library 
 
 ### Low-Level Data Provider Protocol (`AnisetteDataProvider`)
 
-* **`AnisetteDataProvider`**: Public protocol for ADI data providers (`requiresLocalLibraries`, `getAnisetteHeaders`, `startProvision`, `endProvision`).
-* **`UnicornAnisetteDataProvider`**: Pure C Unicorn TCI emulation provider (available on all platforms).
-* **`NativeAnisetteDataProvider`**: Direct host memory-mapped AArch64 execution provider (macOS only).
+* **`AnisetteDataProvider`**: Public protocol for ADI data providers (`getAnisetteHeaders`, `startProvision`, `endProvision`).
 
 ---
 

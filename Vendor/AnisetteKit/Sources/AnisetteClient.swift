@@ -10,7 +10,6 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
-import anisette_core
 
 public enum ProvisioningStorage: Equatable, Sendable {
     case disk
@@ -38,16 +37,14 @@ public extension AnisetteClientProtocol {
         )
     }
 }
-public typealias LibraryDirectoryResolver = @Sendable () throws -> URL
+
 
 public class AnisetteClient: AnisetteClientProtocol, @unchecked Sendable {
 
-    let libDir: URL?
     let provisioningDir: URL
     public let clientInfo: String
     public let userAgent: String
     public let lookupURL: URL
-    public let requiredLibraries: [String]
     public let provider: any AnisetteDataProvider
 
     let routingInfoLock = NSLock()
@@ -58,55 +55,13 @@ public class AnisetteClient: AnisetteClientProtocol, @unchecked Sendable {
         clientInfo: String = AnisetteConstants.defaultClientInfo,
         userAgent: String = AnisetteConstants.defaultUserAgent,
         lookupURL: URL = AnisetteConstants.URLs.grandSlamLookup,
-        requiredLibraries: [String] = AnisetteConstants.Libraries.requiredNames,
-        provider: (any AnisetteDataProvider)? = nil,
-        libraryDirectoryResolver: LibraryDirectoryResolver? = nil
-    ) throws {
+        provider: any AnisetteDataProvider
+    ) {
         self.provisioningDir = provisioningDir
         self.clientInfo = clientInfo
         self.userAgent = userAgent
         self.lookupURL = lookupURL
-        self.requiredLibraries = requiredLibraries
-
-        let resolvedProvider: any AnisetteDataProvider = provider ?? {
-            #if os(macOS)
-            return NativeAnisetteDataProvider()
-            #else
-            return UnicornAnisetteDataProvider()
-            #endif
-        }()
-        self.provider = resolvedProvider
-
-        if resolvedProvider.requiresLocalLibraries {
-            guard let resolver = libraryDirectoryResolver else {
-                throw AnisetteError.librariesNotFound(
-                    reason: "A libraryDirectoryResolver is required for \(type(of: resolvedProvider))."
-                )
-            }
-            let resolvedDir = try resolver()
-            guard Self.validateLibrariesExist(at: resolvedDir, requiredLibraries: requiredLibraries) else {
-                let bulletedLibs = requiredLibraries.map { "  • \($0)" }.joined(separator: "\n")
-                throw AnisetteError.librariesNotFound(
-                    reason: """
-                    Required ADI shared libraries could not be found at: \(resolvedDir.path)
-                    \(bulletedLibs)
-                    """
-                )
-            }
-            self.libDir = resolvedDir
-        } else {
-            self.libDir = try? libraryDirectoryResolver?()
-        }
-    }
-
-    public static func validateLibrariesExist(at directory: URL, requiredLibraries: [String] = AnisetteConstants.Libraries.requiredNames) -> Bool {
-        guard let isDir = (try? directory.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory, isDir else {
-            return false
-        }
-        let fm = FileManager.default
-        return requiredLibraries.allSatisfy { libName in
-            fm.fileExists(atPath: directory.appendingPathComponent(libName).path)
-        }
+        self.provider = provider
     }
 
     public func getAnisetteData(
@@ -147,7 +102,6 @@ extension AnisetteClient {
         defer { cleanup() }
 
         let response = try await provider.getAnisetteHeaders(
-            libDir: libDir?.path ?? "",
             provisioningDir: provisioningDir.path,
             identifier: identifier.uuidBytes,
             adiPb: [UInt8](adiPbData)
@@ -259,26 +213,30 @@ extension AnisetteClient {
         verboseLog("[AnisetteKit] Got SPIM (\(spim.count) bytes). Running local start_provision...")
 
         let provResult = try await provider.startProvision(
-            libDir: libDir?.path ?? "",
             provisioningDir: provisioningDir.path,
             identifier: identifier.uuidBytes,
             spim: [UInt8](spim)
         )
         verboseLog("[AnisetteKit] start_provision OK — session=\(provResult.session), cpim=\(provResult.cpim.count) bytes")
 
-        verboseLog("[AnisetteKit] Sending CPIM to Apple finish provisioning...")
-        let (ptm, tk, ptmRinfo) = try await fetchPtmTk(endURL: endURL, cpim: provResult.cpim, identifier: identifier, routingInfo: activeRoutingInfo, headers: customHeaders)
-        if let ptmRinfo = ptmRinfo { activeRoutingInfo = ptmRinfo }
-        verboseLog("[AnisetteKit] Got PTM (\(ptm.count) bytes) and TK (\(tk.count) bytes). Running local end_provision...")
+        let adiPb: Data
+        do {
+            verboseLog("[AnisetteKit] Sending CPIM to Apple finish provisioning...")
+            let (ptm, tk, ptmRinfo) = try await fetchPtmTk(endURL: endURL, cpim: provResult.cpim, identifier: identifier, routingInfo: activeRoutingInfo, headers: customHeaders)
+            if let ptmRinfo = ptmRinfo { activeRoutingInfo = ptmRinfo }
+            verboseLog("[AnisetteKit] Got PTM (\(ptm.count) bytes) and TK (\(tk.count) bytes). Running local end_provision...")
 
-        let adiPb = try await provider.endProvision(
-            libDir: libDir?.path ?? "",
-            provisioningDir: provisioningDir.path,
-            identifier: identifier.uuidBytes,
-            session: provResult.session,
-            ptm: [UInt8](ptm),
-            tk: [UInt8](tk)
-        )
+            adiPb = try await provider.endProvision(
+                provisioningDir: provisioningDir.path,
+                identifier: identifier.uuidBytes,
+                session: provResult.session,
+                ptm: [UInt8](ptm),
+                tk: [UInt8](tk)
+            )
+        } catch {
+            await provider.cancelProvision(session: provResult.session)
+            throw error
+        }
         verboseLog("[AnisetteKit] end_provision OK — adi.pb size=\(adiPb.count) bytes")
 
         if let finalRinfo = activeRoutingInfo {

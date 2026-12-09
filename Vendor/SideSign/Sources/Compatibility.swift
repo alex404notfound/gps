@@ -14,7 +14,6 @@ public typealias ALTLogging                 = SideSignLogging
 public typealias ALTAccount                 = Account
 public typealias ALTTeam                    = Team
 public typealias ALTTeamType                = TeamType
-public typealias ALTCertificate             = KeyStore
 public typealias ALTX509Certificate         = X509Certificate
 public typealias ALTDevice                  = Device
 public typealias ALTDeviceType              = DeviceType
@@ -22,7 +21,6 @@ public typealias ALTAppID                   = AppID
 public typealias ALTFeature                 = Feature
 public typealias ALTEntitlement             = Entitlement
 public typealias ALTAppGroup                = AppGroup
-public typealias ALTApplication             = AppBundle
 public typealias ALTProvisioningProfile       = ProvisioningProfile
 public typealias ALTListedProvisioningProfile = ListedProvisioningProfile
 public typealias ProvisioningProfileType    = ProfileType
@@ -32,15 +30,10 @@ public typealias ALTAppleAPISession         = Session
 public typealias ALTAppleAPI                = DeveloperPortal
 public typealias ALTAppleAPIService         = DeveloperPortal
 public typealias ALTAppleAPIProtocol        = DeveloperPortalAPI
-public typealias Signer                     = AppBundleSigner
-public typealias ALTSigner                  = AppBundleSigner
-public typealias ALTCodeSigner              = AppBundleSigner
-public typealias ALTCodeSignerAPI           = CodeSignerAPI
 public typealias ALTAppleAPIError           = DeveloperPortalError
 public typealias ALTError                   = SignerError
 public typealias ALTServerError             = ServerError
 public typealias ALTCertificateError        = CertificateError
-public typealias CertificatesManager        = CertificateParser
 
 public let AltSignErrorDomain               = "com.altstore.AltSign"
 public let ALTAppleAPIErrorDomain           = "com.altstore.AltSign.AppleAPI"
@@ -99,54 +92,6 @@ public extension Dictionary where Key == String {
     }
 }
 
-public extension AppBundleSigner {
-    init(team: Team, certificate: KeyStore) {
-        self.init(team: team, keyStore: certificate)
-    }
-
-    var certificate: KeyStore { keyStore }
-}
-
-public extension KeyStore {
-    init(x509: X509Certificate, privateKey: Data, password: String? = nil) {
-        self.init(certificate: x509, privateKey: privateKey, password: password)
-    }
-
-    init(p12Data: Data) throws {
-        try self.init(p12Data: p12Data, password: "")
-    }
-
-    var x509: X509Certificate { certificate }
-    var serialNumber: String { certificate.serialNumber }
-    var identifier: String? {
-        get { certificate.identifier }
-        set { certificate.identifier = newValue }
-    }
-    var name: String { certificate.name }
-    var machineIdentifier: String? {
-        get { certificate.machineIdentifier }
-        set { certificate.machineIdentifier = newValue }
-    }
-    var machineName: String? {
-        get { certificate.machineName }
-        set { certificate.machineName = newValue }
-    }
-    var requesterEmail: String? {
-        get { certificate.requesterEmail }
-        set { certificate.requesterEmail = newValue }
-    }
-    var data: Data? { certificate.data }
-    var p12Data: Data { (try? exportP12(password: nil)) ?? Data() }
-
-    func encryptedP12Data(password: String) throws -> Data {
-        try exportP12(password: password)
-    }
-
-    func unencryptedP12Data() throws -> Data {
-        try exportP12(password: nil)
-    }
-}
-
 public extension AppGroup {
     var groupIdentifier: String { identifier }
 }
@@ -156,24 +101,6 @@ public extension Data {
         ASN1Helper.parseTLV(from: self)?.tag == 0x30
     }
 }
-
-#if canImport(UIKit)
-import UIKit
-public extension AppBundle {
-    var icon: UIImage? {
-        guard let iconURL else { return nil }
-        return UIImage(contentsOfFile: iconURL.path)
-    }
-}
-#elseif canImport(AppKit)
-import AppKit
-public extension AppBundle {
-    var icon: NSImage? {
-        guard let iconURL else { return nil }
-        return NSImage(contentsOf: iconURL)
-    }
-}
-#endif
 
 #if canImport(Darwin)
 extension Feature: _ObjectiveCBridgeable {

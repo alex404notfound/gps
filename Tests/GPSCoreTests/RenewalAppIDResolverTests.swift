@@ -124,6 +124,40 @@ private func resolve(_ portal: AppIDPortalStub, bundle: String = gpsBundle) asyn
     #expect(await portal.registeredBundles.isEmpty)
 }
 
+@Test func prefetchedListingReplacesOnlyTheFirstFetch() async throws {
+    let existing = TestAppID(identifier: "PREFETCHED")
+    let portal = AppIDPortalStub(snapshots: [[]], registration: .failure(PortalFailure.registrationLimit))
+    let result = try await RenewalAppIDResolver.resolve(
+        bundleIdentifier: gpsBundle, now: appIDNow, prefetched: .success([existing]),
+        fetch: { try await portal.fetch() }, register: { try await portal.register($0) })
+    #expect(result == existing)
+    #expect(await portal.fetchCount == 0)
+    #expect(await portal.registeredBundles.isEmpty)
+}
+
+@Test func conflictAfterPrefetchedListingRereadsFromTheNetwork() async throws {
+    let existing = TestAppID(identifier: "CREATED-ELSEWHERE")
+    let portal = AppIDPortalStub(snapshots: [[existing]], registration: .failure(RenewalAppIDError.alreadyRegistered))
+    let result = try await RenewalAppIDResolver.resolve(
+        bundleIdentifier: gpsBundle, now: appIDNow, prefetched: .success([]),
+        fetch: { try await portal.fetch() }, register: { try await portal.register($0) })
+    #expect(result == existing)
+    #expect(await portal.fetchCount == 1)
+    #expect(await portal.registeredBundles == [gpsBundle])
+}
+
+@Test func failedPrefetchNeverTriggersRegistration() async {
+    let portal = AppIDPortalStub(snapshots: [[]], registration: .success(TestAppID(identifier: "NEW")))
+    await #expect(throws: PortalFailure.unavailable) {
+        try await RenewalAppIDResolver.resolve(
+            bundleIdentifier: gpsBundle, now: appIDNow,
+            prefetched: Result<[TestAppID], Error>.failure(PortalFailure.unavailable),
+            fetch: { try await portal.fetch() }, register: { try await portal.register($0) })
+    }
+    #expect(await portal.fetchCount == 0)
+    #expect(await portal.registeredBundles.isEmpty)
+}
+
 @Test func cancellationAfterListingPreventsRegistration() async {
     let portal = AppIDPortalStub(snapshots: [[]], registration: .success(TestAppID(identifier: "NEW")))
     let task = Task {

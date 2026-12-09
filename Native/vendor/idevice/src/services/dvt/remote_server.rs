@@ -299,7 +299,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     ///
     /// This captures the shared state by clone so callers can await it
     /// alongside operations that hold a mutable borrow of the client.
-    pub(crate) fn disconnect_waiter(&self) -> impl Future<Output = ()> + Send + 'static
+    pub fn disconnect_waiter(&self) -> impl Future<Output = ()> + Send + 'static
     where
         R: 'static,
     {

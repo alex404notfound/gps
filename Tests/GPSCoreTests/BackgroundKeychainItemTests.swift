@@ -12,6 +12,9 @@ private final class TestKeychain: KeychainClient, @unchecked Sendable {
     private var hasUnlocked = true
     private var updateFailure: OSStatus?
     private var updates = 0
+    private var queries: [[String: Any]] = []
+
+    var copyQueries: [[String: Any]] { lock.withLock { queries } }
 
     var updateCount: Int { lock.withLock { updates } }
 
@@ -45,11 +48,13 @@ private final class TestKeychain: KeychainClient, @unchecked Sendable {
 
     func copyMatching(_ query: [String: Any]) -> (OSStatus, [String: Any]?) {
         lock.withLock {
-            #expect(query[kSecReturnData as String] as? Bool == true)
+            queries.append(query)
             #expect(query[kSecReturnAttributes as String] as? Bool == true)
             guard let item = items[key(query)] else { return (errSecItemNotFound, nil) }
             guard accessible(item) else { return (errSecInteractionNotAllowed, nil) }
-            return (errSecSuccess, item)
+            var result = item
+            if query[kSecReturnData as String] as? Bool != true { result.removeValue(forKey: kSecValueData as String) }
+            return (errSecSuccess, result)
         }
     }
 
@@ -167,4 +172,51 @@ private final class TestKeychain: KeychainClient, @unchecked Sendable {
     try item.save(updated)
     client.setLocked(true)
     #expect(try item.load() == updated)
+}
+
+@Test func existsReturnsFalseWhenNotFoundAndTrueWhenPresent() throws {
+    let client = TestKeychain()
+    let item = BackgroundKeychainItem(service: "test", account: "refresh", client: client)
+    #expect(try item.exists() == false)
+    try item.save(Data("x".utf8))
+    #expect(try item.exists() == true)
+    try item.delete()
+    #expect(try item.exists() == false)
+}
+
+@Test func existsDoesNotRequestSecretData() throws {
+    let client = TestKeychain()
+    let item = BackgroundKeychainItem(service: "test", account: "refresh", client: client)
+    try item.save(Data("x".utf8))
+    #expect(try item.exists())
+    let query = try #require(client.copyQueries.last)
+    #expect(query[kSecReturnData as String] == nil)
+    #expect(query[kSecReturnAttributes as String] as? Bool == true)
+    #expect(query[kSecMatchLimit as String] as? String == kSecMatchLimitOne as String)
+}
+
+@Test func existsMigratesAccessibilityLikeLoad() throws {
+    let client = TestKeychain()
+    client.seed(service: "test", account: "refresh", data: Data("old".utf8))
+    let item = BackgroundKeychainItem(service: "test", account: "refresh", client: client)
+    #expect(try item.exists())
+    #expect(client.updateCount == 1)
+    #expect(try item.exists())
+    #expect(try item.load() == Data("old".utf8))
+    #expect(client.updateCount == 1)
+    client.setLocked(true)
+    #expect(try item.exists())
+}
+
+@Test func existsReportsMigrationFailureAndLockedLegacyItems() throws {
+    let client = TestKeychain()
+    client.seed(service: "test", account: "refresh", data: Data("old".utf8))
+    let item = BackgroundKeychainItem(service: "test", account: "refresh", client: client)
+    client.failUpdates(with: errSecInteractionNotAllowed)
+    #expect(throws: KeychainStatusError.self) { try item.exists() }
+    client.failUpdates(with: nil)
+    client.setLocked(true)
+    #expect(throws: KeychainStatusError.self) { try item.exists() }
+    client.setLocked(false)
+    #expect(try item.exists())
 }

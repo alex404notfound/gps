@@ -45,11 +45,4 @@ public enum AnisetteConstants {
         public static let adiPb = "adi.pb"
         public static let rinfo = "rinfo"
     }
-
-    public enum Libraries {
-        public static let requiredNames = [
-            "libstoreservicescore.so",
-            "libCoreADI.so"
-        ]
-    }
 }

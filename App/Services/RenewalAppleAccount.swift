@@ -190,14 +190,37 @@ actor RenewalAppleAccount {
         portal = DeveloperPortal(session: session)
     }
 
+    /// Result of the last successful Keychain read. A failed read is never
+    /// stored, and every credential save or delete clears it. Session expiry is
+    /// re-evaluated against the clock on each call.
+    private var cachedSession: (expiration: Date?, present: Bool, email: String?)?
+
+    /// The first read per process also migrates legacy Keychain accessibility.
+    private func cachedOrLoad() -> (expiration: Date?, present: Bool, email: String?)? {
+        if let cachedSession { return cachedSession }
+        let loaded: RenewalCredentialState?
+        do { loaded = try RenewalCredentials.load() } catch { return nil }
+        let session = loaded?.authSession?.session
+        let entry = (expiration: session?.expirationDate, present: session != nil, email: loaded?.email)
+        cachedSession = entry
+        return entry
+    }
+
     var hasSession: Bool {
-        guard let state = try? RenewalCredentials.load(),
-              let session = state.authSession?.session else { return false }
-        return session.isValid
+        guard let entry = cachedOrLoad(), entry.present else { return false }
+        guard let expiration = entry.expiration else { return true }
+        return Date() < expiration
+    }
+
+    /// Lowercased account email (or a fixed placeholder) for the automatic-attempt key.
+    var attemptAccountKey: String {
+        guard let entry = cachedOrLoad() else { return "account-unavailable" }
+        return entry.email?.lowercased() ?? "no-account"
     }
 
     func signOut() throws {
         sessionGeneration += 1
+        cachedSession = nil
         try RenewalCredentials.delete()
     }
 
@@ -220,6 +243,7 @@ actor RenewalAppleAccount {
             let (data, updatedState) = try await freshAnisette(for: state)
             try checkGeneration(generation)
             state = updatedState
+            cachedSession = nil // no suspension point until the save returns
             try RenewalCredentials.save(state)
             anisette = data
         } catch let error as AnisetteSetupError {
@@ -244,6 +268,7 @@ actor RenewalAppleAccount {
         try Task.checkCancellation()
         state.email = trimmedEmail
         state.authSession = authenticated
+        cachedSession = nil // no suspension point until the save returns
         try RenewalCredentials.save(state)
     }
 
@@ -291,6 +316,7 @@ actor RenewalAppleAccount {
             timeToLive: old.timeToLive
         )
         state.authSession = AuthSession(account: saved.account, session: session)
+        cachedSession = nil // no suspension point until the save returns
         try RenewalCredentials.save(state)
 
         let account: Account
@@ -322,6 +348,18 @@ actor RenewalAppleAccount {
         guard !referenceCertificates.isEmpty else {
             throw RenewalAccountError.signingCertificateUnavailable
         }
+        // The read-only App ID listing overlaps the certificate check. Both are
+        // structured children: if the check throws, the listing is cancelled
+        // and awaited before this function exits. Registration happens only
+        // inside the resolver, after the certificate check below has passed.
+        async let prefetchedAppIDs: Result<[AppID], Error> = {
+            do {
+                try await self.checkGeneration(generation)
+                return .success(try await self.portal.fetchAppIDs(for: team, session: session))
+            } catch {
+                return .failure(error)
+            }
+        }()
         do {
             let activeCertificates = try await portal.fetchCertificates(for: team, session: session)
             guard activeCertificates.contains(where: { cert in
@@ -335,10 +373,13 @@ actor RenewalAppleAccount {
             throw RenewalAccountError.portalUnavailable
         }
 
+        let prefetched = await prefetchedAppIDs
+
         let appID: AppID
         do {
             appID = try await RenewalAppIDResolver.resolve(
                 bundleIdentifier: reference.bundleIdentifier,
+                prefetched: prefetched,
                 fetch: { [portal] in
                     try await self.checkGeneration(generation)
                     return try await portal.fetchAppIDs(for: team, session: session)

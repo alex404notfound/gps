@@ -14,8 +14,10 @@ public struct Coordinate: Codable, Hashable, Sendable {
         (-90...90).contains(latitude) && (-180...180).contains(longitude)
     }
 
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
     public var formatted: String {
-        String(format: "%.5f, %.5f", locale: Locale(identifier: "en_US_POSIX"), latitude, longitude)
+        String(format: "%.5f, %.5f", locale: Self.posixLocale, latitude, longitude)
     }
 
     public func validated() throws -> Self {

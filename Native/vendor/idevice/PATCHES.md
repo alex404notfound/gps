@@ -12,6 +12,10 @@ correlated DVT location replies; Cryptex persistence handling; and HTTPS
 requirements for Apple personalization. The relevant source is under
 `src/remote_pairing/`, `src/services/`, `src/sni.rs`, and `src/tss.rs`.
 
+`RemoteServerClient::disconnect_waiter` in `src/services/dvt/remote_server.rs`
+is now `pub` (was `pub(crate)`) so the native worker can detect a closed DVT
+connection without waiting for the next command.
+
 The pair-record OPACK decoder regression in `src/remote_pairing/opack.rs` now
 uses a fully artificial encoded packet. Its account, serial, address, device
 identifier, model, key bytes, and numeric ID are synthetic sentinels; the

@@ -42,10 +42,12 @@ final class RenewalModel {
         try RenewalProfile(cmsData: referenceData())
     }
 
+    @ObservationIgnored private lazy var embeddedReferenceDigest: String? = (try? referenceData()).map { Self.digest($0) }
+
     private init() {
         enabled = UserDefaults.standard.bool(forKey: "signingRefresh.enabled")
-        if let data = try? referenceData(),
-           UserDefaults.standard.string(forKey: "signingRefresh.referenceHash") == Self.digest(data) {
+        if let digest = embeddedReferenceDigest,
+           UserDefaults.standard.string(forKey: "signingRefresh.referenceHash") == digest {
             verifiedExpiration = UserDefaults.standard.object(forKey: "signingRefresh.expiration") as? Date
             verifiedAt = UserDefaults.standard.object(forKey: "signingRefresh.verifiedAt") as? Date
         }
@@ -186,7 +188,7 @@ final class RenewalModel {
             recordOutcome("refresh failed", error: error)
             return false
         }
-        let attemptKey = automaticAttemptKey(configuration: configuration)
+        let attemptKey = await automaticAttemptKey(configuration: configuration)
         let persistedAttempt = UserDefaults.standard.object(forKey: "signingRefresh.lastAutomaticAttempt") as? Date
         let persistedKey = UserDefaults.standard.string(forKey: "signingRefresh.automaticAttemptKey")
         if persistedKey != attemptKey { clearAutomaticAttempt() }
@@ -255,7 +257,7 @@ final class RenewalModel {
                 reference: referenceProfile(), deviceID: configuration.device.identifier,
                 now: .now, minimumExpiration: verifiedExpiration)
         }
-        let referenceData = try referenceData()
+        _ = try referenceData()
         try Task.checkCancellation()
         status = "Installing and checking the GPS profile on this iPhone…"
         recordOutcome("install started")
@@ -265,7 +267,9 @@ final class RenewalModel {
         stateRevision &+= 1
         clearAutomaticAttempt()
         verifiedAt = .now
-        UserDefaults.standard.set(Self.digest(referenceData), forKey: "signingRefresh.referenceHash")
+        if let digest = embeddedReferenceDigest {
+            UserDefaults.standard.set(digest, forKey: "signingRefresh.referenceHash")
+        }
         UserDefaults.standard.set(profile.expiration, forKey: "signingRefresh.expiration")
         UserDefaults.standard.set(verifiedAt, forKey: "signingRefresh.verifiedAt")
         // An optional Keychain cleanup cannot undo iOS's verified installation.
@@ -281,10 +285,9 @@ final class RenewalModel {
         return status
     }
 
-    private func automaticAttemptKey(configuration: SetupConfiguration) -> String {
-        let account: String
-        do { account = (try RenewalCredentials.load())?.email?.lowercased() ?? "no-account" }
-        catch { account = "account-unavailable" }
+    private func automaticAttemptKey(configuration: SetupConfiguration) async -> String {
+        // Served from the account actor's cache, so no extra Keychain read or JSON decode.
+        let account = await RenewalAppleAccount.shared.attemptAccountKey
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let setup = (try? encoder.encode(configuration)) ?? Data()
@@ -407,8 +410,9 @@ private struct PendingRenewalStore: Sendable {
     }
 
     func containsProfile() -> Bool {
-        guard let data = try? load() else { return false }
-        return (1...RenewalProfile.maximumCMSSize).contains(data.count)
+        // Presence only: avoids reading the secret bytes on every reload.
+        // Size is enforced on save and when the profile is actually loaded.
+        (try? item.exists()) ?? false
     }
 
     func save(_ data: Data) throws {

@@ -14,11 +14,6 @@ typedef struct GPSNativeSession GPSNativeSession;
 // out_error receives an allocated UTF-8 string that gps_native_error_free owns.
 // The caller owns a successful session and must disconnect it. Do not call
 // disconnect concurrently with set or reset on the same session.
-int32_t gps_native_connect(const uint8_t *setup_json,
-                           size_t setup_len,
-                           GPSNativeSession **out_session,
-                           char **out_error);
-
 // assets_directory is an absolute, app-owned Restore directory containing
 // BuildManifest.plist and its four referenced Cryptex payload files. If the
 // developer image is already mounted, this directory is not read. Otherwise
@@ -56,13 +51,6 @@ int32_t gps_native_install_profile(const uint8_t *setup_json,
                                    size_t profile_len,
                                    char **out_error);
 
-// Returns a JSON array of base64 CMS profile bytes. This contains sensitive
-// installed-profile data; keep it private and free with gps_native_error_free.
-int32_t gps_native_copy_profiles(const uint8_t *setup_json,
-                                 size_t setup_len,
-                                 char **out_json,
-                                 char **out_error);
-
 // Opt-in route diagnostic. Connects only to the configured local device IP on
 // Lockdown port 62078 and the configured RemotePairing port; it never sends
 // pairing, profile, or location data. Returns sanitized JSON containing only
@@ -73,6 +61,11 @@ int32_t gps_native_probe_local_route(const uint8_t *setup_json,
                                      size_t setup_len,
                                      char **out_json,
                                      char **out_error);
+
+// Local route lookup for an IPv4 device address; sends no packets. Returns 1
+// when the route leaves through a VPN (or the address is loopback), 0 when it
+// leaves through another interface or there is no route, -1 when unknown.
+int32_t gps_native_vpn_route_status(const char *host);
 
 void gps_native_disconnect(GPSNativeSession *session);
 void gps_native_error_free(char *error);

@@ -9,7 +9,9 @@ struct LocationMonitoringPolicy {
         let minimumMovement: Double?
     }
 
-    var mode: Mode = .idle
+    var mode: Mode = .idle {
+        didSet { if mode != oldValue { hasSeenSimulatedSample = false } }
+    }
     var isBackground = false
     var isLowPowerMode = false
 
@@ -25,5 +27,27 @@ struct LocationMonitoringPolicy {
             }
             return Sampling(accuracy: .kilometer, minimumMovement: 100)
         }
+    }
+
+    /// True once a software-simulated sample arrived in the current applied session.
+    private(set) var hasSeenSimulatedSample = false
+
+    /// Starts a fresh applied session, even if one was already active.
+    mutating func beginAppliedSession() {
+        mode = .applied
+        hasSeenSimulatedSample = false
+    }
+
+    /// Feeds one fresh sample's `isSimulatedBySoftware` (nil when unknown).
+    /// Returns true when a non-simulated sample follows a simulated one in an
+    /// applied session, meaning iOS stopped simulating. A real fix delivered
+    /// before the first simulated sample is ignored; unknown never ends it.
+    mutating func sampleShowsSimulationEnded(isSimulatedBySoftware: Bool?) -> Bool {
+        guard mode == .applied, let isSimulatedBySoftware else { return false }
+        if isSimulatedBySoftware {
+            hasSeenSimulatedSample = true
+            return false
+        }
+        return hasSeenSimulatedSample
     }
 }

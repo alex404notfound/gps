@@ -25,7 +25,6 @@ let package = Package(
 
         .package(url: "https://github.com/mahee96/CodeSignKit.git", revision: "d0c67710fda9a2646b9e829cb2cf443892728371"),
         .package(url: "https://github.com/mahee96/GSACryptoKit.git", revision: "eae2590eaf17fe98ce9c76b3ec2bd42b780eb123"),
-        .package(url: "https://github.com/SideStore/libdeflate", revision: "da6c7dae03b78dc71af973664575e4209786fbfe"),
         .package(path: "../AnisetteKit")
     ],
 
@@ -33,13 +32,21 @@ let package = Package(
         .target(
             name: "SideSign",
             dependencies: [
-                .product(name: "libdeflate", package: "libdeflate"),
                 .product(name: "Crypto", package: "swift-crypto"),
                 "AnisetteKit",
                 "CodeSignKit",
                 "GSACryptoKit"
             ],
-            path: "Sources"
+            path: "Sources",
+            exclude: [
+                "Archiver",
+                "CodeSigning",
+                "Certificates/PKCS12Parser.swift",
+                "Models/AppBundle.swift",
+                "Models/CertificateRequest.swift",
+                "Models/InfoPlistParser.swift",
+                "Models/KeyStore.swift"
+            ]
         )
     ],
 

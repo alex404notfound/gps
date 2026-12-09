@@ -615,6 +615,12 @@ async fn remote_pairing_tunnel(
     tunnel_stream
         .set_nodelay(true)
         .map_err(|e| format!("tunnel socket low-latency setting {:?}: {e}", e.kind()))?;
+    // Best effort: let the kernel notice a silently dead peer (about 4 minutes).
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(120))
+        .with_interval(Duration::from_secs(30))
+        .with_retries(4);
+    let _ = socket2::SockRef::from(&tunnel_stream).set_tcp_keepalive(&keepalive);
     let tunnel = connect_tls_psk_tunnel_native(tunnel_stream, pairing.encryption_key())
         .await
         .map_err(|e| format!("TLS-PSK/CDTunnel: {}", describe_device_error(&e)))?;
@@ -911,19 +917,36 @@ async fn copy_profiles_from_device(
     Ok(profiles)
 }
 
-async fn install_profile(setup: ValidatedSetup, profile: Vec<u8>) -> Result<(), String> {
-    profile::validate_profile(&profile, &setup.expected_udid)?;
+/// Installs `profile` and confirms it via readback. The borrowed slice is
+/// copied exactly once for the transport.
+async fn install_profile(setup: ValidatedSetup, profile: &[u8]) -> Result<(), String> {
+    profile::validate_profile(profile, &setup.expected_udid)?;
     let mut connection = profile_connection(setup).await?;
     connection
         .client()
-        .install(profile.clone())
+        .install(profile.to_vec())
         .await
         .map_err(|_| "misagent rejected the profile installation".to_string())?;
     let readback = copy_profiles_from_device(&mut connection).await?;
-    if !profile::confirms_readback(&profile, &readback) {
+    if !profile::confirms_readback(profile, &readback) {
         return Err("installed profile was absent from misagent readback".into());
     }
     Ok(())
+}
+
+const CONNECTION_CLOSED: &str = "location service connection closed";
+
+struct Closed;
+
+/// Waits for the next command, or reports that the device connection closed first.
+async fn recv_or_closed<T>(
+    receiver: &mut UnboundedReceiver<T>,
+    closed: &mut (impl Future<Output = ()> + Unpin),
+) -> Result<Option<T>, Closed> {
+    tokio::select! {
+        command = receiver.recv() => Ok(command),
+        () = closed => Err(Closed),
+    }
 }
 
 async fn worker_loop(
@@ -941,6 +964,9 @@ async fn worker_loop(
                 return;
             }
         };
+    // The waiter is 'static, so it can be awaited while `location` borrows `server`.
+    let disconnected = server.disconnect_waiter();
+    tokio::pin!(disconnected);
     let mut location =
         match tokio::time::timeout(COMMAND_TIMEOUT, LocationSimulationClient::new(&mut server))
             .await
@@ -970,9 +996,19 @@ async fn worker_loop(
                     }
                     break;
                 }
+                () = &mut disconnected => {
+                    let _ = terminal_failure.send(CONNECTION_CLOSED.into());
+                    break;
+                }
             }
         } else {
-            receiver.recv().await
+            match recv_or_closed(&mut receiver, &mut disconnected).await {
+                Ok(command) => command,
+                Err(Closed) => {
+                    let _ = terminal_failure.send(CONNECTION_CLOSED.into());
+                    break;
+                }
+            }
         };
         let Some(command) = command else {
             break;
@@ -1043,7 +1079,7 @@ fn result_code(out_error: *mut *mut c_char, result: Result<(), String>) -> i32 {
 fn connect_native(
     setup_json: *const u8,
     setup_len: usize,
-    assets_directory: Option<PathBuf>,
+    assets_directory: PathBuf,
     out_session: *mut *mut GPSNativeSession,
     out_error: *mut *mut c_char,
 ) -> i32 {
@@ -1073,22 +1109,17 @@ fn connect_native(
         }
     };
     // Initial setup, image status, optional mount, post-mount discovery, DVT.
-    let connect_timeout = if assets_directory.is_some() {
-        CONNECT_TIMEOUT * 4 + PREPARATION_TIMEOUT
-    } else {
-        CONNECT_TIMEOUT * 2
-    };
+    let connect_timeout = CONNECT_TIMEOUT * 4 + PREPARATION_TIMEOUT;
     let worker = thread::spawn(move || {
         let _completion = WorkerCompletion(finished_tx);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
         match runtime {
             Ok(runtime) => {
                 runtime.block_on(worker_loop(
                     setup,
-                    assets_directory,
+                    Some(assets_directory),
                     receiver,
                     ready_tx,
                     failure_tx,
@@ -1166,16 +1197,6 @@ pub extern "C" fn gps_native_poll_failure(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gps_native_connect(
-    setup_json: *const u8,
-    setup_len: usize,
-    out_session: *mut *mut GPSNativeSession,
-    out_error: *mut *mut c_char,
-) -> i32 {
-    connect_native(setup_json, setup_len, None, out_session, out_error)
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn gps_native_connect_with_assets(
     setup_json: *const u8,
     setup_len: usize,
@@ -1193,13 +1214,7 @@ pub extern "C" fn gps_native_connect_with_assets(
         Ok(directory) => directory,
         Err(error) => return result_code(out_error, Err(error)),
     };
-    connect_native(
-        setup_json,
-        setup_len,
-        Some(directory),
-        out_session,
-        out_error,
-    )
+    connect_native(setup_json, setup_len, directory, out_session, out_error)
 }
 
 fn setup_from_c(setup_json: *const u8, setup_len: usize) -> Result<ValidatedSetup, String> {
@@ -1208,6 +1223,27 @@ fn setup_from_c(setup_json: *const u8, setup_len: usize) -> Result<ValidatedSetu
     }
     let data = unsafe { std::slice::from_raw_parts(setup_json, setup_len) };
     validate_setup(data)
+}
+
+/// Local route lookup before Connect: 1 when the device address routes through a
+/// VPN (or is loopback), 0 when it clearly does not, -1 when it cannot tell or the
+/// host is not an IPv4 address. Sends no packets.
+#[unsafe(no_mangle)]
+pub extern "C" fn gps_native_vpn_route_status(host: *const c_char) -> i32 {
+    if host.is_null() {
+        return -1;
+    }
+    let Ok(text) = unsafe { CStr::from_ptr(host) }.to_str() else {
+        return -1;
+    };
+    let Ok(ip) = text.parse::<std::net::Ipv4Addr>() else {
+        return -1;
+    };
+    match route_probe::vpn_route(ip) {
+        route_probe::VpnRoute::Ready => 1,
+        route_probe::VpnRoute::Missing => 0,
+        route_probe::VpnRoute::Unknown => -1,
+    }
 }
 
 /// Opt-in, connect-only route comparison. No pairing or location protocol is sent.
@@ -1282,53 +1318,17 @@ pub extern "C" fn gps_native_install_profile(
     if profile_bytes.is_null() || profile_len == 0 || profile_len > profile::MAX_PROFILE_BYTES {
         return result_code(out_error, Err("invalid profile pointer or length".into()));
     }
-    let profile = unsafe { std::slice::from_raw_parts(profile_bytes, profile_len) }.to_vec();
+    // The caller keeps this buffer alive for the whole synchronous call, and
+    // `run_profile_operation` blocks until the borrowing future completes.
+    let profile = unsafe { std::slice::from_raw_parts(profile_bytes, profile_len) };
     // Do the cheap target checks before opening any socket or allocating a runtime.
-    if let Err(error) = profile::validate_profile(&profile, &setup.expected_udid) {
+    if let Err(error) = profile::validate_profile(profile, &setup.expected_udid) {
         return result_code(out_error, Err(error));
     }
     result_code(
         out_error,
         run_profile_operation(install_profile(setup, profile)),
     )
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn gps_native_copy_profiles(
-    setup_json: *const u8,
-    setup_len: usize,
-    out_json: *mut *mut c_char,
-    out_error: *mut *mut c_char,
-) -> i32 {
-    if !out_error.is_null() {
-        unsafe { *out_error = ptr::null_mut() };
-    }
-    if out_json.is_null() {
-        return result_code(out_error, Err("missing profile output pointer".into()));
-    }
-    unsafe { *out_json = ptr::null_mut() };
-    let setup = match setup_from_c(setup_json, setup_len) {
-        Ok(setup) => setup,
-        Err(error) => return result_code(out_error, Err(error)),
-    };
-    let result = run_profile_operation(async move {
-        let mut connection = profile_connection(setup).await?;
-        let profiles = copy_profiles_from_device(&mut connection).await?;
-        let encoded: Vec<String> = profiles
-            .iter()
-            .map(|profile| STANDARD.encode(profile))
-            .collect();
-        serde_json::to_string(&encoded)
-            .map_err(|_| "profile readback serialization failed".to_string())
-    });
-    match result {
-        Ok(json) => {
-            let output = CString::new(json).expect("base64 JSON contains no NUL");
-            unsafe { *out_json = output.into_raw() };
-            0
-        }
-        Err(error) => result_code(out_error, Err(error)),
-    }
 }
 
 fn execute(
@@ -1417,6 +1417,38 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_connection_wakes_idle_worker_wait() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let waiter = {
+            let notify = notify.clone();
+            async move { notify.notified().await }
+        };
+        tokio::pin!(waiter);
+        {
+            let mut wait = Box::pin(recv_or_closed(&mut rx, &mut waiter));
+            tokio::select! {
+                _ = wait.as_mut() => panic!("resolved before close"),
+                () = tokio::task::yield_now() => {}
+            }
+            notify.notify_one();
+            assert!(matches!(wait.await, Err(Closed)));
+        }
+        drop(tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn command_is_delivered_before_closed_connection() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+        tx.send(7).unwrap();
+        let mut never = Box::pin(std::future::pending::<()>());
+        assert!(matches!(
+            recv_or_closed(&mut rx, &mut never).await,
+            Ok(Some(7))
+        ));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stalled_connection_phase_uses_thirty_second_deadline() {

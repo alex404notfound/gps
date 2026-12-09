@@ -10,8 +10,6 @@ import Foundation
 import AnisetteKit
 
 public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
-    public var requiresLocalLibraries: Bool { false }
-
     public let serverURL: URL
 
     private final class ProvisioningSessionManager: @unchecked Sendable {
@@ -51,7 +49,6 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
     }
 
     public func getAnisetteHeaders(
-        libDir: String,
         provisioningDir: String,
         identifier: [UInt8],
         adiPb: [UInt8]
@@ -111,7 +108,6 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
     }
 
     public func startProvision(
-        libDir: String,
         provisioningDir: String,
         identifier: [UInt8],
         spim: [UInt8]
@@ -166,7 +162,6 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
     }
 
     public func endProvision(
-        libDir: String,
         provisioningDir: String,
         identifier: [UInt8],
         session: UInt32,
@@ -205,6 +200,10 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         }
     }
 
+    public func cancelProvision(session: UInt32) async {
+        Self.sessionManager.retrieve(for: session)?.cancel(with: .normalClosure, reason: nil)
+    }
+
     private func sendWebSocketJSON(_ dict: [String: String], to webSocketTask: URLSessionWebSocketTask) async throws {
         let data = try JSONSerialization.data(withJSONObject: dict)
         guard let str = String(data: data, encoding: .utf8) else {
@@ -213,8 +212,24 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
         try await webSocketTask.send(.string(str))
     }
 
+    private static let receiveTimeoutNanoseconds: UInt64 = 30_000_000_000
+
+    /// Receives one message, cancelling the socket and throwing if nothing arrives within `receiveTimeout`.
+    private static func receiveWithTimeout(from webSocketTask: URLSessionWebSocketTask) async throws -> URLSessionWebSocketTask.Message {
+        try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
+            group.addTask { try await webSocketTask.receive() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: receiveTimeoutNanoseconds)
+                webSocketTask.cancel(with: .normalClosure, reason: nil)
+                throw AnisetteError.badServerResponse(statusCode: -1, payload: "Remote provisioning timed out")
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+
     private func receiveWebSocketJSON(from webSocketTask: URLSessionWebSocketTask) async throws -> [String: Any] {
-        let msg = try await webSocketTask.receive()
+        let msg = try await Self.receiveWithTimeout(from: webSocketTask)
         let str: String
         switch msg {
         case .string(let s):

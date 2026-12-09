@@ -41,6 +41,8 @@ final class AppModel {
     var cellularConnectionCheck: String?
     var directConnectionCandidates: [String] = []
     var directConnectionResult: String?
+    /// Set when Connect stopped because the device address did not route through a VPN.
+    private(set) var needsLocalVPN = false
 
     @ObservationIgnored private let session: LocationSession
     @ObservationIgnored private let monitor = LocationMonitor()
@@ -70,7 +72,9 @@ final class AppModel {
         }
     }
     @ObservationIgnored private var pendingImportAttempted = false
-    @ObservationIgnored private let pathMonitor = NWPathMonitor()
+    // Only runs while a connection is being made or held; NWPathMonitor cannot restart after cancel().
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private var sceneIsBackground = false
     @ObservationIgnored private var networkPathSummary = "System network path has not been reported yet."
 
     private var setupDirectory: URL {
@@ -104,15 +108,18 @@ final class AppModel {
         }
         restoreSetup()
         record("App opened; previous device location is not assumed.")
-        observeNetworkPath()
     }
 
-    deinit { pathMonitor.cancel() }
+    deinit { pathMonitor?.cancel() }
 
-    private func makeDiagnosticText() -> String {
+    private static let staticDiagnosticHeader: [String] = {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
-        return (["GPS Reconstruction \(version) (build \(build))", "iOS \(UIDevice.current.systemVersion)",
+        return ["GPS Reconstruction \(version) (build \(build))", "iOS \(UIDevice.current.systemVersion)"]
+    }()
+
+    private func makeDiagnosticText() -> String {
+        (Self.staticDiagnosticHeader + [
                  "Connection: \(connectionState.title)",
                  "Setup: \(configuration == nil ? "not imported" : "stored in Keychain")",
                  "Reported location has not been independently verified.", ""] + events).joined(separator: "\n")
@@ -191,7 +198,7 @@ final class AppModel {
             }
             var candidate = self.favorites
             candidate.append(SavedPlace(name: name, coordinate: selectedCoordinate))
-            if let detail = await self.persistPlaces(PlaceCollection(favorites: candidate, recent: self.recentPlaces)) {
+            if let detail = await self.persistFavorites(candidate) {
                 self.statusMessage = "Your places could not be saved. \(detail)"
             } else {
                 self.favorites = candidate
@@ -204,7 +211,7 @@ final class AppModel {
             guard let self else { return }
             var candidate = self.favorites
             candidate.removeAll { $0.id == id }
-            if let detail = await self.persistPlaces(PlaceCollection(favorites: candidate, recent: self.recentPlaces)) {
+            if let detail = await self.persistFavorites(candidate) {
                 self.statusMessage = "Your places could not be saved. \(detail)"
             } else {
                 self.favorites = candidate
@@ -336,11 +343,21 @@ final class AppModel {
         }
         actionInProgress = true
         defer { actionInProgress = false }
+        // A missing LocalDevVPN otherwise surfaces only after the dial times out.
+        if directHost == nil,
+           await LocalConnectionProbe.shared.vpnRoute(host: configuration.transport.host) == .missing {
+            needsLocalVPN = true
+            statusMessage = "LocalDevVPN isn't on. Turn it on, then tap Connect again."
+            record("Connect stopped before dialing: the Device IP does not route through a VPN.")
+            return
+        }
+        needsLocalVPN = false
         sessionPresentationGeneration &+= 1
         let presentationGeneration = sessionPresentationGeneration
         connectionState = .connecting
         statusMessage = nil
         if let directHost { directConnectionResult = "Connecting directly to \(directHost)…" }
+        startNetworkPathMonitor()
         record("\(directHost == nil ? "Connect" : "Direct pairing test") requested. \(networkPathSummary)")
         var failure: Error?
         do {
@@ -357,6 +374,7 @@ final class AppModel {
         } catch {
             failure = error
             monitor.stop()
+            stopNetworkPathMonitor()
             if let directHost {
                 directConnectionResult = "\(directHost): \(error.localizedDescription)"
                 record("Direct pairing test \(directHost) failed: \(error.localizedDescription.prefix(600))")
@@ -399,6 +417,7 @@ final class AppModel {
         do { try await session.disconnect(); record("Disconnected; no implicit reset requested.") }
         catch { failure = error }
         monitor.stop()
+        stopNetworkPathMonitor()
         await updateSession(failure: failure)
     }
 
@@ -409,10 +428,31 @@ final class AppModel {
         guard presentationGeneration == sessionPresentationGeneration else { return }
         terminalEventRevision &+= 1
         monitor.stop()
+        stopNetworkPathMonitor()
         connectionState = .failed(failure)
         operationState = .idle
         statusMessage = LocationSession.terminalFailureNotice
         record("Terminal heartbeat failure ended the session; no reset was requested.")
+    }
+
+    /// The monitor already stopped itself. Drop the native session so the UI no
+    /// longer claims "Connected"; no reset is sent. Skipped while another action
+    /// is in flight, which will publish its own session snapshot.
+    private func endSessionAfterSimulationEnded() {
+        guard !actionInProgress, connectionState.isConnected else { return }
+        actionInProgress = true
+        sessionPresentationGeneration &+= 1
+        let generation = sessionPresentationGeneration
+        stopNetworkPathMonitor()
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.actionInProgress = false }
+            var failure: Error?
+            do { try await self.session.disconnect() } catch { failure = error }
+            guard generation == self.sessionPresentationGeneration else { return }
+            await self.updateSession(failure: failure)
+            if failure == nil { self.statusMessage = "iOS stopped reporting the simulated location. Reconnect to continue." }
+        }
     }
 
     func apply() async {
@@ -435,11 +475,8 @@ final class AppModel {
                 let elapsed = self.elapsedMilliseconds(since: startedAt)
                 await self.enqueuePlaceTransaction { [weak self] in
                     guard let self else { return }
-                    var candidateRecent = self.recentPlaces
-                    candidateRecent.removeAll { $0.coordinate == selectedCoordinate }
-                    candidateRecent.insert(SavedPlace(name: name, coordinate: selectedCoordinate), at: 0)
-                    candidateRecent = Array(candidateRecent.prefix(12))
-                    if let detail = await self.persistPlaces(PlaceCollection(favorites: self.favorites, recent: candidateRecent)) {
+                    guard let candidateRecent = RecentPlaces.recording(name: name, coordinate: selectedCoordinate, in: self.recentPlaces) else { return }
+                    if let detail = await self.persistRecent(candidateRecent) {
                         storageMessage = "Location request accepted, but recent places could not be saved. \(detail)"
                     } else {
                         self.recentPlaces = candidateRecent
@@ -497,11 +534,14 @@ final class AppModel {
     }
 
     func recordSceneActive() {
+        // Leave background mode first so the record below publishes the full text once.
+        sceneIsBackground = false
         record("Scene became active; existing connection state has not been rechecked.")
     }
 
     func recordSceneBackground() {
         monitor.sceneEnteredBackground()
+        sceneIsBackground = true
         record("Scene entered background.")
         Task {
             await withBackgroundTime(name: "Save diagnostics") {
@@ -660,6 +700,12 @@ final class AppModel {
                 reportedSourceStatus = "Last iOS sample: source unavailable."
                 record("iOS sample source became unavailable.")
             }
+        case .simulationEnded:
+            let notice = "iOS stopped reporting the simulated location. Reconnect to continue."
+            monitorStatus = notice
+            reportedSourceStatus = notice
+            record("iOS reported a non-simulated sample after simulated ones; the simulation ended. No reset was requested.")
+            endSessionAfterSimulationEnded()
         case .resetAwaitingSample:
             resetReadbackStatus = "Reset sent; checking the location reported by iOS."
             record("Waiting for a fresh post-reset iOS sample.")
@@ -689,10 +735,20 @@ final class AppModel {
         }
     }
 
-    private func persistPlaces(_ collection: PlaceCollection) async -> String? {
+    private func persistFavorites(_ favorites: [SavedPlace]) async -> String? {
         guard !needsPlaceRecovery else { return "The existing saved places file is protected after a load error." }
         do {
-            try await placeWriter.save(collection)
+            try await placeWriter.saveFavorites(favorites)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private func persistRecent(_ recent: [SavedPlace]) async -> String? {
+        guard !needsPlaceRecovery else { return "The existing saved places file is protected after a load error." }
+        do {
+            try await placeWriter.saveRecent(recent)
             return nil
         } catch {
             return error.localizedDescription
@@ -706,8 +762,17 @@ final class AppModel {
         persistDiagnostics()
     }
 
-    private func observeNetworkPath() {
-        pathMonitor.pathUpdateHandler = { [weak self] path in
+    private func stopNetworkPathMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    private func startNetworkPathMonitor() {
+        stopNetworkPathMonitor()
+        let pathMonitor = NWPathMonitor()
+        self.pathMonitor = pathMonitor
+        networkPathSummary = "System network path has not been reported yet."
+        pathMonitor.pathUpdateHandler = { [weak self, weak pathMonitor] path in
             let state: String
             switch path.status {
             case .satisfied: state = "satisfied"
@@ -727,7 +792,9 @@ final class AppModel {
             // NWPathMonitor describes the system path, not the individual VPN socket route.
             let summary = "System path: \(state); uses \(used.isEmpty ? "none" : used.joined(separator: "/")); available \(available.isEmpty ? "none" : available.joined(separator: "/"))."
             Task { @MainActor [weak self] in
-                guard let self, self.networkPathSummary != summary else { return }
+                // Ignore late callbacks from a monitor that has been stopped or replaced.
+                guard let self, let pathMonitor, self.pathMonitor === pathMonitor,
+                      self.networkPathSummary != summary else { return }
                 self.networkPathSummary = summary
                 self.record(summary)
             }
@@ -737,8 +804,9 @@ final class AppModel {
 
     private func persistDiagnostics() {
         let snapshot = makeDiagnosticText()
-        diagnosticText = snapshot
-        diagnosticsWriter.schedule(Data(snapshot.utf8))
+        // Nobody can see the text in the background; publish once when active again.
+        if !sceneIsBackground { diagnosticText = snapshot }
+        diagnosticsWriter.schedule(Data(snapshot.utf8), delay: sceneIsBackground ? .seconds(5) : .milliseconds(200))
     }
 
     private func withBackgroundTime(name: String, operation: () async -> Void) async {

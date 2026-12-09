@@ -95,6 +95,19 @@ final class LocalConnectionProbe: @unchecked Sendable {
 
     private init() {}
 
+    enum VPNRoute: Sendable { case ready, missing, unknown }
+
+    /// Local route lookup for the device address; sends no packets. Only
+    /// `.missing` means the address clearly does not route through a VPN.
+    func vpnRoute(host: String) async -> VPNRoute {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let status = host.withCString { gps_native_vpn_route_status($0) }
+                continuation.resume(returning: status == 1 ? .ready : status == 0 ? .missing : .unknown)
+            }
+        }
+    }
+
     func check(configuration: SetupConfiguration) async throws -> LocalConnectionProbeResult {
         let data = try configuration.encoded()
         return try await withCheckedThrowingContinuation { continuation in

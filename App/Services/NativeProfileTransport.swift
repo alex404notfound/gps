@@ -28,40 +28,6 @@ final class NativeProfileTransport: @unchecked Sendable {
         }
     }
 
-    func profiles(configuration: SetupConfiguration) async throws -> [Data] {
-        let setup = try configuration.encoded()
-        return try await perform {
-            var output: UnsafeMutablePointer<CChar>?
-            var error: UnsafeMutablePointer<CChar>?
-            let status = setup.withUnsafeBytes { bytes in
-                gps_native_copy_profiles(
-                    bytes.bindMemory(to: UInt8.self).baseAddress,
-                    bytes.count,
-                    &output,
-                    &error
-                )
-            }
-            defer { if let output { gps_native_error_free(output) } }
-            try self.check(status, error: error)
-            guard let output else {
-                throw GPSError.transport("The iPhone returned no provisioning profiles response.")
-            }
-            let json = Data(String(cString: output).utf8)
-            let encoded: [String]
-            do { encoded = try JSONDecoder().decode([String].self, from: json) }
-            catch { throw GPSError.transport("The iPhone returned malformed provisioning profiles.") }
-            guard encoded.count <= 64 else {
-                throw GPSError.transport("The iPhone returned too many provisioning profiles.")
-            }
-            return try encoded.map { value in
-                guard let profile = Data(base64Encoded: value), profile.count <= RenewalProfile.maximumCMSSize else {
-                    throw GPSError.transport("The iPhone returned a malformed provisioning profile.")
-                }
-                return profile
-            }
-        }
-    }
-
     private func perform<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
             queue.async {

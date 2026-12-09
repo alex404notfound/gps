@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import Crypto
 import AnisetteKit
 
 private final class HTTPSRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -24,98 +23,6 @@ private final class HTTPSRedirectGuard: NSObject, URLSessionTaskDelegate, @unche
 
 public enum AnisetteMode: Sendable, Equatable, Codable, Hashable {
     case remote(server: URL)
-    case localODA(libsDir: URL, provisioningDir: URL? = nil)
-    case remoteODA(sourceURL: URL, fallbackURL: URL? = nil)
-}
-
-public struct ODAInfo: Codable, Equatable, Sendable {
-    public let url: String?
-    public let base64Payload: String?
-    public let sha256: String?
-
-    enum CodingKeys: String, CodingKey {
-        case url
-        case sha256
-        case sha
-        case s
-        case l
-        case payload
-        case data
-        case libraries
-    }
-
-    public init(url: String? = nil, base64Payload: String? = nil, sha256: String? = nil) {
-        self.url = url
-        self.base64Payload = base64Payload
-        self.sha256 = sha256
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let decodedSha = (try? container.decodeIfPresent(String.self, forKey: .sha256))
-            ?? (try? container.decodeIfPresent(String.self, forKey: .sha))
-            ?? (try? container.decodeIfPresent(String.self, forKey: .s))
-        self.sha256 = decodedSha
-
-        var decodedL: String? = try? container.decodeIfPresent(String.self, forKey: .l)
-        if decodedL == nil { decodedL = try? container.decodeIfPresent(String.self, forKey: .libraries) }
-        if decodedL == nil { decodedL = try? container.decodeIfPresent(String.self, forKey: .payload) }
-        if decodedL == nil { decodedL = try? container.decodeIfPresent(String.self, forKey: .data) }
-        let lVal = decodedL
-        let urlVal = try? container.decodeIfPresent(String.self, forKey: .url)
-
-        if let raw = lVal ?? urlVal {
-            if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
-                self.url = raw
-                self.base64Payload = nil
-            } else {
-                self.url = nil
-                self.base64Payload = raw
-            }
-        } else {
-            self.url = nil
-            self.base64Payload = nil
-        }
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encodeIfPresent(url, forKey: .url)
-        try container.encodeIfPresent(base64Payload, forKey: .l)
-        try container.encodeIfPresent(sha256, forKey: .s)
-    }
-}
-
-public enum ODAValue: Codable, Equatable, Sendable {
-    case path(String)
-    case direct(ODAInfo)
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if let stringVal = try? container.decode(String.self) {
-            self = .path(stringVal)
-        } else if let info = try? container.decode(ODAInfo.self) {
-            self = .direct(info)
-        } else {
-            throw DecodingError.typeMismatch(
-                ODAValue.self,
-                DecodingError.Context(
-                    codingPath: decoder.codingPath,
-                    debugDescription: "Expected String or ODAInfo dictionary for 'oda'"
-                )
-            )
-        }
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self {
-        case .path(let path):
-            try container.encode(path)
-        case .direct(let info):
-            try container.encode(info)
-        }
-    }
 }
 
 public struct AnisetteServerItem: Codable, Identifiable, Hashable, Sendable {
@@ -155,28 +62,22 @@ public struct AnisetteServerItem: Codable, Identifiable, Hashable, Sendable {
 
 public struct AnisetteServerData: Codable, Sendable {
     public let servers: [AnisetteServerItem]
-    public let oda: ODAValue?
 
     enum CodingKeys: String, CodingKey {
         case servers
-        case oda
     }
 
-    public init(servers: [AnisetteServerItem], oda: ODAValue? = nil) {
+    public init(servers: [AnisetteServerItem]) {
         self.servers = servers
-        self.oda = oda
     }
 
     public init(from decoder: Decoder) throws {
         if let container = try? decoder.container(keyedBy: CodingKeys.self) {
             self.servers = (try? container.decode([AnisetteServerItem].self, forKey: .servers)) ?? []
-            self.oda = try? container.decodeIfPresent(ODAValue.self, forKey: .oda)
         } else if let array = try? decoder.singleValueContainer().decode([AnisetteServerItem].self) {
             self.servers = array
-            self.oda = nil
         } else {
             self.servers = []
-            self.oda = nil
         }
     }
 }
@@ -184,14 +85,6 @@ public struct AnisetteServerData: Codable, Sendable {
 public enum AnisetteError: LocalizedError, Sendable {
     case modeNotConfigured
     case invalidServerSourceURL
-    case missingODAEntry
-    case downloadFailed(String)
-    case sha256Mismatch(expected: String, actual: String)
-    case invalidBase64Payload
-    case decompressionFailed(String)
-    case missingRequiredLibs([String])
-    case appGroupContainerNotFound
-    case providerNotReady(String)
     case invalidAnisetteData
     case badServerResponse(statusCode: Int, payload: String)
     case noServersConfigured
@@ -208,22 +101,6 @@ public enum AnisetteError: LocalizedError, Sendable {
             return "Invalid Anisette server list source URL."
         case .invalidURL:
             return "Invalid URL provided for Anisette endpoint."
-        case .missingODAEntry:
-            return "No 'oda' configuration found in Anisette servers JSON."
-        case .downloadFailed(let reason):
-            return "Failed to download On-Device Anisette package: \(reason)"
-        case .sha256Mismatch(let expected, let actual):
-            return "SHA-256 checksum mismatch for On-Device Anisette package (expected \(expected), got \(actual))."
-        case .invalidBase64Payload:
-            return "Downloaded On-Device Anisette payload is not valid Base64 data."
-        case .decompressionFailed(let reason):
-            return "Failed to decompress On-Device Anisette archive: \(reason)"
-        case .missingRequiredLibs(let names):
-            return "Required ADI shared libraries (\(names.joined(separator: ", "))) were not found in the extracted archive."
-        case .appGroupContainerNotFound:
-            return "Shared App Group container URL could not be resolved."
-        case .providerNotReady(let reason):
-            return "Local Anisette provider is not ready: \(reason)"
         case .invalidAnisetteData:
             return "Failed to construct valid AnisetteData from local or remote Anisette headers."
         case .badServerResponse(let statusCode, let payload):
@@ -250,14 +127,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
         URLSession(configuration: .ephemeral, delegate: HTTPSRedirectGuard(), delegateQueue: nil)
     }()
 
-    public static func validateLibrariesExist(at directory: URL) -> Bool {
-        AnisetteClient.validateLibrariesExist(at: directory)
-    }
-
     public var activeMode: AnisetteMode?
     public let baseAnisetteDirectory: URL
-    private var localProvider: AnisetteClient?
-    private var isCaching: Bool = false
 
     private struct RemoteAnisetteCacheEntry {
         let serverURL: URL
@@ -303,27 +174,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
         self.activeMode = mode
     }
 
-    public var localLibsDir: URL {
-        baseAnisetteDirectory.appendingPathComponent(Constants.Anisette.localLibsSubdirectory, isDirectory: true)
-    }
-
-    public var remoteLibsDir: URL {
-        baseAnisetteDirectory.appendingPathComponent(Constants.Anisette.remoteLibsSubdirectory, isDirectory: true)
-    }
-
     public var provisioningDir: URL {
         baseAnisetteDirectory.appendingPathComponent(Constants.Anisette.provisioningSubdirectory, isDirectory: true)
-    }
-
-    public var libsDir: URL {
-        if AnisetteClient.validateLibrariesExist(at: localLibsDir) {
-            return localLibsDir
-        }
-        return remoteLibsDir
-    }
-
-    public func isReady() -> Bool {
-        AnisetteClient.validateLibrariesExist(at: libsDir)
     }
 
     public static func validateServer(url: URL, strict: Bool = false) async -> Bool {
@@ -490,34 +342,13 @@ public final class AnisetteDataManager: @unchecked Sendable {
         switch mode {
         case .remote(let server):
             try FileManager.default.createDirectory(at: provisioningDir, withIntermediateDirectories: true)
-            return try AnisetteClient(
+            return AnisetteClient(
                 provisioningDir: provisioningDir,
                 clientInfo: clientInfo,
                 userAgent: Constants.Anisette.defaultUserAgent,
                 lookupURL: Constants.Anisette.URLs.grandSlamLookup,
-                requiredLibraries: Constants.Anisette.Libraries.requiredNames,
                 provider: RemoteAnisetteDataProvider(serverURL: server)
             )
-
-        case .localODA(let libDir, let prov):
-            let targetProvDir = prov ?? provisioningDir
-            try FileManager.default.createDirectory(at: targetProvDir, withIntermediateDirectories: true)
-            return try AnisetteClient(
-                provisioningDir: targetProvDir,
-                clientInfo: clientInfo,
-                userAgent: Constants.Anisette.defaultUserAgent,
-                lookupURL: Constants.Anisette.URLs.grandSlamLookup,
-                requiredLibraries: Constants.Anisette.Libraries.requiredNames,
-                libraryDirectoryResolver: { libDir }
-            )
-
-        case .remoteODA(let sourceURL, let fallbackURL):
-            try FileManager.default.createDirectory(at: libsDir, withIntermediateDirectories: true)
-            try FileManager.default.createDirectory(at: provisioningDir, withIntermediateDirectories: true)
-            if !AnisetteClient.validateLibrariesExist(at: libsDir, requiredLibraries: Constants.Anisette.Libraries.requiredNames) {
-                try await setupFromRemote(serverSourceURL: sourceURL, fallbackODAURL: fallbackURL, clientInfo: clientInfo)
-            }
-            return try await ensureProviderLoaded(clientInfo: clientInfo)
         }
     }
 
@@ -578,162 +409,5 @@ public final class AnisetteDataManager: @unchecked Sendable {
 
         let decoder = JSONDecoder()
         return try decoder.decode(AnisetteServerData.self, from: data)
-    }
-
-    public func fetchODAInfo(from serverSourceURL: URL, fallbackODAURL: URL? = nil) async throws -> ODAInfo {
-        guard serverSourceURL.scheme?.lowercased() == "https" else { throw AnisetteError.invalidURL }
-        var request = URLRequest(url: serverSourceURL)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-
-        let (data, response) = try await Self.httpsOnlySession.data(for: request)
-        guard let httpResp = response as? HTTPURLResponse, httpResp.isSuccess else {
-            let status = (response as? HTTPURLResponse)?.safeStatusCode ?? -1
-            throw AnisetteError.downloadFailed("Server list request failed with HTTP \(status)")
-        }
-
-        let decoder = JSONDecoder()
-        if let directInfo = try? decoder.decode(ODAInfo.self, from: data),
-           directInfo.url != nil || directInfo.base64Payload != nil {
-            return directInfo
-        }
-
-        let serverData = try? decoder.decode(AnisetteServerData.self, from: data)
-
-        switch serverData?.oda {
-        case .direct(let directInfo):
-            return directInfo
-
-        case .path(let pathString):
-            let targetURL = (URL(string: pathString)?.scheme != nil ? URL(string: pathString) : URL(string: pathString, relativeTo: serverSourceURL)?.absoluteURL) ?? fallbackODAURL
-            guard let url = targetURL else { throw AnisetteError.missingODAEntry }
-            return try await fetchODAData(from: url)
-
-        case .none:
-            guard let fallbackURL = fallbackODAURL else {
-                throw AnisetteError.missingODAEntry
-            }
-            return try await fetchODAData(from: fallbackURL)
-        }
-    }
-
-    private func fetchODAData(from url: URL) async throws -> ODAInfo {
-        guard url.scheme?.lowercased() == "https" else { throw AnisetteError.invalidURL }
-        var odaReq = URLRequest(url: url)
-        odaReq.cachePolicy = .reloadIgnoringLocalCacheData
-        let (odaData, odaResp) = try await Self.httpsOnlySession.data(for: odaReq)
-        guard let httpOdaResp = odaResp as? HTTPURLResponse, httpOdaResp.isSuccess else {
-            let status = (odaResp as? HTTPURLResponse)?.safeStatusCode ?? -1
-            throw AnisetteError.downloadFailed("ODA metadata request failed with HTTP \(status)")
-        }
-        return try JSONDecoder().decode(ODAInfo.self, from: odaData)
-    }
-
-    public func downloadAndCacheLibs(from oda: ODAInfo, targetDirectory: URL? = nil, clientInfo: String = Constants.Anisette.defaultClientInfo) async throws {
-        guard !isCaching else {
-            while isCaching {
-                try await Task.sleep(nanoseconds: Constants.Anisette.cachingPollingDelayNanoseconds)
-            }
-            return
-        }
-        isCaching = true
-        defer { isCaching = false }
-
-        let libDir = targetDirectory ?? remoteLibsDir
-        let prov = provisioningDir
-        let fm = FileManager.default
-
-        try fm.createDirectory(at: libDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: prov, withIntermediateDirectories: true)
-
-        let zipData = try await resolveZipData(from: oda)
-
-        guard let expectedSHA = oda.sha256, !expectedSHA.isEmpty else {
-            throw AnisetteError.downloadFailed("Missing SHA-256 for On-Device Anisette package.")
-        }
-        let zipSHA = computeSHA256(data: zipData)
-        guard zipSHA.caseInsensitiveCompare(expectedSHA) == .orderedSame else {
-            throw AnisetteError.sha256Mismatch(expected: expectedSHA, actual: zipSHA)
-        }
-
-        let tempZipURL = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".zip")
-        try zipData.write(to: tempZipURL, options: .atomic)
-        defer { try? fm.removeItem(at: tempZipURL) }
-
-        try fm.unzipArchive(at: tempZipURL, to: libDir)
-
-        guard AnisetteClient.validateLibrariesExist(at: libDir, requiredLibraries: Constants.Anisette.Libraries.requiredNames) else {
-            throw AnisetteError.missingRequiredLibs(Constants.Anisette.Libraries.requiredNames)
-        }
-
-        self.localProvider = try AnisetteClient(
-            provisioningDir: prov,
-            clientInfo: clientInfo,
-            userAgent: Constants.Anisette.defaultUserAgent,
-            lookupURL: Constants.Anisette.URLs.grandSlamLookup,
-            requiredLibraries: Constants.Anisette.Libraries.requiredNames,
-            libraryDirectoryResolver: { libDir }
-        )
-    }
-
-    private func resolveZipData(from oda: ODAInfo) async throws -> Data {
-        if let inlineBase64 = oda.base64Payload,
-           let decoded = Data(base64Encoded: inlineBase64.trimmingCharacters(in: .whitespacesAndNewlines), options: .ignoreUnknownCharacters) {
-            return decoded
-        }
-        guard let urlStr = oda.url, let downloadURL = URL(string: urlStr) else {
-            throw AnisetteError.downloadFailed("No valid URL or Base64 payload in ODA configuration.")
-        }
-        guard downloadURL.scheme?.lowercased() == "https" else { throw AnisetteError.invalidURL }
-        var request = URLRequest(url: downloadURL)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (downloadedData, response) = try await Self.httpsOnlySession.data(for: request)
-        guard let httpResp = response as? HTTPURLResponse, httpResp.isSuccess else {
-            let status = (response as? HTTPURLResponse)?.safeStatusCode ?? -1
-            throw AnisetteError.downloadFailed("Package download failed with HTTP \(status)")
-        }
-        if let rawString = String(data: downloadedData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let decoded = Data(base64Encoded: rawString, options: .ignoreUnknownCharacters) {
-            return decoded
-        }
-        return downloadedData
-    }
-
-    public func setupFromRemote(serverSourceURL: URL, fallbackODAURL: URL? = nil, force: Bool = false, clientInfo: String = Constants.Anisette.defaultClientInfo) async throws {
-        let targetLibDir = remoteLibsDir
-        if !force && AnisetteClient.validateLibrariesExist(at: targetLibDir, requiredLibraries: Constants.Anisette.Libraries.requiredNames) {
-            debugLog("[AnisetteDataManager] Remote libraries already present in \(targetLibDir.path), using cache.")
-            return
-        }
-        let odaInfo = try await fetchODAInfo(from: serverSourceURL, fallbackODAURL: fallbackODAURL)
-        try await downloadAndCacheLibs(from: odaInfo, targetDirectory: targetLibDir, clientInfo: clientInfo)
-    }
-
-    public func ensureProviderLoaded(clientInfo: String = Constants.Anisette.defaultClientInfo) async throws -> AnisetteClient {
-        if let existing = self.localProvider {
-            return existing
-        }
-
-        let libDir = libsDir
-        let prov = provisioningDir
-
-        if AnisetteClient.validateLibrariesExist(at: libDir, requiredLibraries: Constants.Anisette.Libraries.requiredNames) {
-            let provider = try AnisetteClient(
-                provisioningDir: prov,
-                clientInfo: clientInfo,
-                userAgent: Constants.Anisette.defaultUserAgent,
-                lookupURL: Constants.Anisette.URLs.grandSlamLookup,
-                requiredLibraries: Constants.Anisette.Libraries.requiredNames,
-                libraryDirectoryResolver: { libDir }
-            )
-            self.localProvider = provider
-            return provider
-        }
-
-        throw AnisetteError.providerNotReady("ADI shared libraries missing locally at: \(libDir.path)")
-    }
-
-    private func computeSHA256(data: Data) -> String {
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
     }
 }

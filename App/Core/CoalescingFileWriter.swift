@@ -10,6 +10,8 @@ final class CoalescingFileWriter: @unchecked Sendable {
     private var pending: Data?
     private var lastWritten: Data?
     private var scheduled = false
+    private var scheduledDeadline: DispatchTime?
+    private var generation: UInt64 = 0
 
     init(delay: DispatchTimeInterval = .milliseconds(200),
          write: @escaping @Sendable (Data) throws -> Void,
@@ -27,13 +29,24 @@ final class CoalescingFileWriter: @unchecked Sendable {
         }, onFailure: onFailure)
     }
 
-    func schedule(_ data: Data) {
+    /// Queues `data` for writing after `delay` (default: the writer's own delay).
+    /// A burst coalesces into one write. A later request with an earlier deadline
+    /// pulls the pending write forward; a later deadline never postpones it.
+    func schedule(_ data: Data, delay requested: DispatchTimeInterval? = nil) {
+        let delay = requested ?? self.delay
         queue.async {
             self.pending = data
-            guard !self.scheduled else { return }
+            let deadline = DispatchTime.now() + delay
+            if self.scheduled, let current = self.scheduledDeadline, current <= deadline { return }
             self.scheduled = true
-            self.queue.asyncAfter(deadline: .now() + self.delay) {
+            self.scheduledDeadline = deadline
+            self.generation &+= 1
+            let generation = self.generation
+            self.queue.asyncAfter(deadline: deadline) {
+                // A superseded (earlier-rescheduled) timer does nothing.
+                guard self.scheduled, self.generation == generation else { return }
                 self.scheduled = false
+                self.scheduledDeadline = nil
                 self.writePending()
             }
         }

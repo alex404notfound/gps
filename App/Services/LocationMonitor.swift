@@ -17,6 +17,7 @@ final class LocationMonitor: NSObject, @preconcurrency CLLocationManagerDelegate
         case monitoringStarted(backgroundEnabled: Bool)
         case monitoringStopped
         case sourceChanged(Source)
+        case simulationEnded
         case resetAwaitingSample
         case freshNonSimulatedAfterReset(milliseconds: UInt64)
         case resetTimedOut
@@ -36,6 +37,7 @@ final class LocationMonitor: NSObject, @preconcurrency CLLocationManagerDelegate
     private var resetSentAt: Date?
     private var resetStartedAt: UInt64?
     private var resetGeneration: UInt64 = 0
+    private var denialGeneration: UInt64 = 0
     private var resetTimeout: Task<Void, Never>?
 
     override init() {
@@ -52,13 +54,15 @@ final class LocationMonitor: NSObject, @preconcurrency CLLocationManagerDelegate
     deinit { NotificationCenter.default.removeObserver(self) }
 
     func beginAppliedSession() {
+        denialGeneration &+= 1
         cancelResetVerification()
-        policy.mode = .applied
+        policy.beginAppliedSession()
         updateSamplingPolicy()
         activateIfPermitted()
     }
 
     func beginResetVerification() {
+        denialGeneration &+= 1
         policy.mode = .resetVerification
         updateSamplingPolicy()
         activateIfPermitted()
@@ -115,7 +119,7 @@ final class LocationMonitor: NSObject, @preconcurrency CLLocationManagerDelegate
         guard requested else { return }
         if manager.authorizationStatus != .notDetermined { permissionPromptRequested = false }
         if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {
-            onEvent?(.permissionDenied)
+            reportAuthorizationDenied()
             if resetSentAt != nil { onEvent?(.resetVerificationUnavailable) }
             stop()
             return
@@ -141,6 +145,12 @@ final class LocationMonitor: NSObject, @preconcurrency CLLocationManagerDelegate
             if source != lastSource {
                 lastSource = source
                 onEvent?(.sourceChanged(source))
+            }
+
+            if policy.sampleShowsSimulationEnded(isSimulatedBySoftware: location.sourceInformation?.isSimulatedBySoftware) {
+                onEvent?(.simulationEnded)
+                stop()
+                return
             }
 
             if let resetSentAt, let resetStartedAt,
@@ -169,10 +179,6 @@ final class LocationMonitor: NSObject, @preconcurrency CLLocationManagerDelegate
 
     private func activateIfPermitted() {
         guard requested, !updating else { return }
-        guard CLLocationManager.locationServicesEnabled() else {
-            onEvent?(.servicesUnavailable)
-            return
-        }
         switch manager.authorizationStatus {
         case .authorizedAlways, .authorizedWhenInUse:
             guard sceneActive else {
@@ -192,9 +198,25 @@ final class LocationMonitor: NSObject, @preconcurrency CLLocationManagerDelegate
                 onEvent?(.permissionRequested)
             }
         case .restricted, .denied:
-            onEvent?(.permissionDenied)
+            reportAuthorizationDenied()
         @unknown default:
             onEvent?(.servicesUnavailable)
+        }
+    }
+
+    /// iOS reports `.denied` both when this app is denied and when Location
+    /// Services are off system-wide. `locationServicesEnabled()` can block, so
+    /// it runs off the main actor and only classifies the denial; a newer
+    /// session or denial supersedes a stale answer.
+    private func reportAuthorizationDenied() {
+        denialGeneration &+= 1
+        let generation = denialGeneration
+        Task.detached(priority: .utility) { [weak self] in
+            let servicesEnabled = CLLocationManager.locationServicesEnabled()
+            await MainActor.run {
+                guard let self, generation == self.denialGeneration else { return }
+                self.onEvent?(servicesEnabled ? .permissionDenied : .servicesUnavailable)
+            }
         }
     }
 

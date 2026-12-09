@@ -18,30 +18,71 @@ struct PlaceStore: Sendable {
             .appendingPathComponent("places.json")
     }
 
-    func load() throws -> PlaceCollection {
+    private var recentURL: URL { url.deletingLastPathComponent().appendingPathComponent("recent.json") }
+
+    private static func validRecents(_ places: [SavedPlace]) -> [SavedPlace] {
+        Array(places.lazy.filter { $0.coordinate.isValid }.prefix(RecentPlaces.limit))
+    }
+
+    /// Reads at most the size cap; returns nil when the file does not exist.
+    private func readCapped(_ fileURL: URL) throws -> Data? {
         let handle: FileHandle
         do {
-            handle = try FileHandle(forReadingFrom: url)
+            handle = try FileHandle(forReadingFrom: fileURL)
         } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
-            return PlaceCollection()
+            return nil
         }
         defer { try? handle.close() }
-        let data = try handle.read(upToCount: Self.maximumFileSize + 1) ?? Data()
+        return try handle.read(upToCount: Self.maximumFileSize + 1) ?? Data()
+    }
+
+    func load() throws -> PlaceCollection {
+        guard let data = try readCapped(url) else {
+            // No favorites file: recents may still exist on their own.
+            return PlaceCollection(favorites: [], recent: loadRecentFile() ?? [])
+        }
         guard data.count <= Self.maximumFileSize else { throw GPSError.storage("Saved places exceed the supported size. The existing file was preserved.") }
         var collection = try JSONDecoder().decode(PlaceCollection.self, from: data)
         collection.favorites = collection.favorites.filter { $0.coordinate.isValid }
-        collection.recent = Array(collection.recent.lazy.filter { $0.coordinate.isValid }.prefix(12))
+        if let recent = loadRecentFile() {
+            collection.recent = recent
+        } else {
+            // recent.json absent or unreadable: fall back to legacy recents embedded in places.json
+            // and persist them right away so a later favorites-only save cannot lose them.
+            collection.recent = Self.validRecents(collection.recent)
+            if !collection.recent.isEmpty, !FileManager.default.fileExists(atPath: recentURL.path) {
+                try? saveRecent(collection.recent)
+            }
+        }
         return collection
     }
 
-    func save(_ collection: PlaceCollection) throws {
-        let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(collection)
-        guard data.count <= Self.maximumFileSize else {
-            throw GPSError.storage("Saved places exceed the supported size. Remove some places before saving.")
-        }
-        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    /// nil when recent.json is absent, oversized, or corrupt. Never throws: recents are
+    /// disposable and must not trigger favorites recovery.
+    private func loadRecentFile() -> [SavedPlace]? {
+        guard FileManager.default.fileExists(atPath: recentURL.path) else { return nil }
+        guard let data = try? readCapped(recentURL), data.count <= Self.maximumFileSize,
+              let places = try? JSONDecoder().decode([SavedPlace].self, from: data) else { return [] }
+        return Self.validRecents(places)
+    }
+
+    private func write(_ data: Data, to destination: URL, tooLarge: String) throws {
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard data.count <= Self.maximumFileSize else { throw GPSError.storage(tooLarge) }
+        try data.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    /// Writes only places.json. The legacy `recent` key is kept as an empty array so older
+    /// builds can still decode the file; current builds ignore it when recent.json exists.
+    func saveFavorites(_ favorites: [SavedPlace]) throws {
+        let data = try JSONEncoder().encode(PlaceCollection(favorites: favorites, recent: []))
+        try write(data, to: url, tooLarge: "Saved places exceed the supported size. Remove some places before saving.")
+    }
+
+    /// Writes only recent.json (a bare JSON array of at most 12 places).
+    func saveRecent(_ recent: [SavedPlace]) throws {
+        let data = try JSONEncoder().encode(Array(recent.prefix(RecentPlaces.limit)))
+        try write(data, to: recentURL, tooLarge: "Recent places exceed the supported size.")
     }
 
     func moveExistingFileAside() throws -> URL? {
@@ -63,6 +104,7 @@ actor PlaceWriter {
     init(store: PlaceStore) { self.store = store }
 
     func load() throws -> PlaceCollection { try store.load() }
-    func save(_ collection: PlaceCollection) throws { try store.save(collection) }
+    func saveFavorites(_ favorites: [SavedPlace]) throws { try store.saveFavorites(favorites) }
+    func saveRecent(_ recent: [SavedPlace]) throws { try store.saveRecent(recent) }
     func moveExistingFileAside() throws -> URL? { try store.moveExistingFileAside() }
 }

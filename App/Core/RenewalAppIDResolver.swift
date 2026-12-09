@@ -16,6 +16,7 @@ enum RenewalAppIDResolver {
     static func resolve<Record: RenewalAppIDRecord>(
         bundleIdentifier: String,
         now: Date = .now,
+        prefetched: Result<[Record], Error>? = nil,
         fetch: @Sendable () async throws -> [Record],
         register: @Sendable (String) async throws -> Record
     ) async throws -> Record {
@@ -23,7 +24,10 @@ enum RenewalAppIDResolver {
             throw RenewalAppIDError.wrongApp
         }
         try Task.checkCancellation()
-        let records = try await fetch()
+        // A prefetched listing (started concurrently by the caller) stands in
+        // for the first fetch only; the post-conflict re-read always calls fetch.
+        let records: [Record]
+        if let prefetched { records = try prefetched.get() } else { records = try await fetch() }
         try Task.checkCancellation()
         if let existing = try matching(records, bundleIdentifier: bundleIdentifier, now: now) {
             return existing

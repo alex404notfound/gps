@@ -66,3 +66,53 @@ import Testing
                 == now.addingTimeInterval(RenewalSchedule.retryInterval))
     }
 }
+
+private func feed(_ policy: inout LocationMonitoringPolicy, _ simulated: Bool?) -> Bool {
+    policy.sampleShowsSimulationEnded(isSimulatedBySoftware: simulated)
+}
+
+@Test func simulatedThenNonSimulatedEndsAppliedSession() {
+    var policy = LocationMonitoringPolicy()
+    policy.beginAppliedSession()
+    #expect(!feed(&policy, true))
+    #expect(feed(&policy, false))
+}
+
+@Test func nonSimulatedBeforeAnySimulatedSampleIsIgnored() {
+    var policy = LocationMonitoringPolicy()
+    policy.beginAppliedSession()
+    #expect(!feed(&policy, false))
+    #expect(!feed(&policy, true))
+    #expect(feed(&policy, false))
+}
+
+@Test func unknownSourceNeverEndsAppliedSession() {
+    var policy = LocationMonitoringPolicy()
+    policy.beginAppliedSession()
+    #expect(!feed(&policy, true))
+    #expect(!feed(&policy, nil))
+    #expect(policy.hasSeenSimulatedSample)
+}
+
+@Test func simulationEndedStateResetsOnNewAppliedSessionAndStop() {
+    var policy = LocationMonitoringPolicy()
+    policy.beginAppliedSession()
+    _ = feed(&policy, true)
+    policy.beginAppliedSession()
+    #expect(!feed(&policy, false))
+    _ = feed(&policy, true)
+    policy.mode = .idle
+    policy.beginAppliedSession()
+    #expect(!feed(&policy, false))
+}
+
+@Test func simulationEndedIsInactiveDuringResetVerification() {
+    var policy = LocationMonitoringPolicy()
+    policy.mode = .resetVerification
+    #expect(!feed(&policy, true))
+    #expect(!feed(&policy, false))
+    policy.beginAppliedSession()
+    _ = feed(&policy, true)
+    policy.mode = .resetVerification
+    #expect(!feed(&policy, false))
+}

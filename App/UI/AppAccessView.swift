@@ -17,7 +17,7 @@ struct AppAccessView: View {
                     instructionsCard
                     setupCard
                     RenewalCard(model: model.renewal)
-                    diagnosticsCard
+                    DiagnosticsCard()
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
@@ -84,7 +84,14 @@ struct AppAccessView: View {
                 .disabled(isConnecting || model.isCheckingCellularConnection)
             }
 
-            if let statusMessage = model.statusMessage, !statusMessage.isEmpty {
+            if model.needsLocalVPN && !model.connectionState.isConnected {
+                Label("Turn on LocalDevVPN, then tap Connect again.", systemImage: "lock.shield")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.orange)
+                Text("To turn it on automatically, add a Shortcuts automation: When GPS Rebuilt is opened → Set VPN → Connect LocalDevVPN.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let statusMessage = model.statusMessage, !statusMessage.isEmpty {
                 Text(statusMessage)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -154,40 +161,6 @@ struct AppAccessView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(addressEditingDisabled)
-            }
-
-        }
-        .padding(16)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
-    }
-
-    private var diagnosticsCard: some View {
-        let diagnosticText = model.diagnosticText
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Diagnostics", systemImage: "waveform.path.ecg.rectangle")
-                    .font(.headline)
-                Spacer()
-                if !diagnosticText.isEmpty {
-                    ShareLink(item: diagnosticText) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                            .font(.subheadline)
-                    }
-                }
-            }
-
-            if diagnosticText.isEmpty {
-                Text("Connection and command details will appear here.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text(diagnosticText)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
             }
 
         }
@@ -306,5 +279,43 @@ struct AppAccessView: View {
         case .disconnected:
             return "Connect before applying or resetting a location."
         }
+    }
+}
+
+private struct DiagnosticsCard: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let diagnosticText = model.diagnosticText
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Diagnostics", systemImage: "waveform.path.ecg.rectangle")
+                    .font(.headline)
+                Spacer()
+                if !diagnosticText.isEmpty {
+                    ShareLink(item: diagnosticText) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                            .font(.subheadline)
+                    }
+                }
+            }
+
+            if diagnosticText.isEmpty {
+                Text("Connection and command details will appear here.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(diagnosticText)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            }
+
+        }
+        .padding(16)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
     }
 }

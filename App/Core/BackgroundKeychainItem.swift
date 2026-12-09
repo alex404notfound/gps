@@ -33,6 +33,26 @@ struct BackgroundKeychainItem: Sendable {
             throw KeychainStatusError(status: errSecDecode)
         }
 
+        try migrateAccessibilityIfNeeded(item)
+        return data
+    }
+
+    /// Presence check that never requests the secret bytes. Performs the same
+    /// one-time accessibility migration as `load()`. Data size is not checked:
+    /// there is no public attribute for it, and it is enforced on save and load.
+    func exists() throws -> Bool {
+        var request = query
+        request[kSecReturnAttributes as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        let (status, item) = client.copyMatching(request)
+        if status == errSecItemNotFound { return false }
+        try check(status)
+        guard let item else { throw KeychainStatusError(status: errSecDecode) }
+        try migrateAccessibilityIfNeeded(item)
+        return true
+    }
+
+    private func migrateAccessibilityIfNeeded(_ item: [String: Any]) throws {
         if item[kSecAttrAccessible as String] as? String != kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String {
             // Upgrade existing items on their first successful (unlocked) read.
             // Change only accessibility, preserving both the item and its data.
@@ -40,7 +60,6 @@ struct BackgroundKeychainItem: Sendable {
                 kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             ]))
         }
-        return data
     }
 
     func save(_ data: Data) throws {

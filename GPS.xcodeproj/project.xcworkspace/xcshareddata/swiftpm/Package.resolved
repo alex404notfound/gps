@@ -2,14 +2,6 @@
   "originHash" : "ac7c1a3fea94437c2c3d5eebfafd801eef56cc22cdf1c9a4c613525ccd3b20cc",
   "pins" : [
     {
-      "identity" : "anisettekit",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/mahee96/AnisetteKit.git",
-      "state" : {
-        "revision" : "db8b41022697b6c19be8a5f01a1ce834145a2a26"
-      }
-    },
-    {
       "identity" : "codesignkit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/mahee96/CodeSignKit.git",
@@ -23,14 +15,6 @@
       "location" : "https://github.com/mahee96/GSACryptoKit.git",
       "state" : {
         "revision" : "eae2590eaf17fe98ce9c76b3ec2bd42b780eb123"
-      }
-    },
-    {
-      "identity" : "libdeflate",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/SideStore/libdeflate",
-      "state" : {
-        "revision" : "da6c7dae03b78dc71af973664575e4209786fbfe"
       }
     },
     {

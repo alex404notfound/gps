@@ -74,3 +74,36 @@ private final class WriteLog: @unchecked Sendable {
     await writer.flush()
     #expect(try Data(contentsOf: url) == Data("background".utf8))
 }
+
+@Test func perScheduleDelayOverridesTheDefaultDelay() {
+    let completed = DispatchSemaphore(value: 0)
+    let writer = CoalescingFileWriter(delay: .seconds(60), write: { _ in completed.signal() })
+    writer.schedule(Data("short".utf8), delay: .milliseconds(5))
+    #expect(completed.wait(timeout: .now() + .seconds(2)) == .success)
+}
+
+@Test func earlierDeadlinePullsAPendingLongDelayWriteForward() {
+    let log = WriteLog()
+    let completed = DispatchSemaphore(value: 0)
+    let writer = CoalescingFileWriter(delay: .milliseconds(5), write: { data in
+        log.append(data)
+        completed.signal()
+    })
+    writer.schedule(Data("background".utf8), delay: .seconds(60))
+    writer.schedule(Data("foreground".utf8))
+    #expect(completed.wait(timeout: .now() + .seconds(2)) == .success)
+    #expect(log.snapshots == [Data("foreground".utf8)])
+}
+
+@Test func laterDeadlineDoesNotPostponeAPendingWrite() {
+    let log = WriteLog()
+    let completed = DispatchSemaphore(value: 0)
+    let writer = CoalescingFileWriter(delay: .milliseconds(5), write: { data in
+        log.append(data)
+        completed.signal()
+    })
+    writer.schedule(Data("first".utf8))
+    writer.schedule(Data("second".utf8), delay: .seconds(60))
+    #expect(completed.wait(timeout: .now() + .seconds(2)) == .success)
+    #expect(log.snapshots == [Data("second".utf8)])
+}

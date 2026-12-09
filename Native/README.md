@@ -43,16 +43,14 @@ location channel; `gps_native_disconnect` ends it. The caller owns the setup
 JSON and must keep it in the Keychain. Native code neither persists it nor
 logs private keys.
 
-`gps_native_install_profile` and `gps_native_copy_profiles` are separate,
-bounded misagent calls. They use the same authenticated device setup but do
+`gps_native_install_profile` is a separate,
+bounded misagent call. It uses the same authenticated device setup but does
 not mount a developer image, open DVT, or issue location commands. The
 installer accepts at most 2 MiB of CMS profile data. Before any connection,
 it checks the embedded plist's app identifier for `app.gps.reconstruction`
 and its device list for the paired iPhone; misagent enforces Apple's CMS
 signature. Installation reports success only if CopyAll returns the exact
-submitted CMS bytes. CopyAll returns a JSON array of base64 profiles through
-an allocated C string; treat every profile as private data and release the
-string with `gps_native_error_free`. The transport never removes profiles or
+submitted CMS bytes. The transport never removes profiles or
 creates or revokes signing certificates. The Swift wrapper is
 `App/Services/NativeProfileTransport.swift`.
 
@@ -65,6 +63,13 @@ operation has a 60-second bound plus at most two seconds for runtime teardown.
 The user confirmed on-phone profile installation with exact readback and a
 later expiration while USB was unplugged. Launching the app after its old
 embedded profile expires remains untested.
+
+`gps_native_vpn_route_status` runs before Connect. It reads local interface
+addresses and asks the kernel which source address would reach the IPv4
+device IP, without sending a packet. It returns 1 when that route leaves
+through a `utun` interface (or the address is loopback), 0 when it leaves
+through another interface or there is no route, and -1 when it cannot tell.
+The app blocks Connect only on 0.
 
 `gps_native_probe_local_route` is an opt-in, connect-only check for the
 configured LocalDevVPN device IP. It tests Lockdown port 62078 and the setup's
@@ -110,7 +115,7 @@ and a USB loopback-forward port from `GPS_LOCKDOWN_PAIR_RECORD` and
 the encrypted device identity; it never sends a location command or prints
 private values.
 
-`gps_native_connect` accepts UTF-8 JSON in the `gps.setup` version 1 format:
+`gps_native_connect_with_assets` accepts UTF-8 JSON in the `gps.setup` version 1 format:
 
 ```json
 {
@@ -191,8 +196,7 @@ files from that directory, asks Apple TSS for a device-personalized ticket over
 verified HTTPS, installs the image through on-device cryptexd, and verifies
 that it mounted. It then refreshes RSD's service table, verifies the pinned
 device ID again, and waits briefly for DVT to appear. It never rolls a nonce, uninstalls an image,
-or reboots the phone. Image preparation can take up to 180 seconds. The old
-`gps_native_connect` entry point remains available for already-mounted images.
+or reboots the phone. Image preparation can take up to 180 seconds.
 
 The five Apple developer-image files must be copied into the app's private
 Application Support directory before the phone is expected to prepare itself

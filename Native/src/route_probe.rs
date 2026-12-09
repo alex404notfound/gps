@@ -135,19 +135,76 @@ mod apple {
         kind.map_or("unavailable", InterfaceKind::label)
     }
 
+    /// Result of a destination-specific route lookup.
+    enum RouteSource {
+        Address(Ipv4Addr),
+        NoRoute,
+        Unavailable,
+    }
+
     // UDP connect performs a destination-specific route lookup without sending
     // a datagram. It is a route preview, not proof of the TCP socket's path.
-    fn preview_source(target: Ipv4Addr, interfaces: &[Interface]) -> &'static str {
+    fn route_source(target: Ipv4Addr) -> RouteSource {
         let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-            return "unavailable";
+            return RouteSource::Unavailable;
         };
         if socket.connect((target, 62078)).is_err() {
-            return "unavailable";
+            return RouteSource::NoRoute;
         }
-        let Ok(SocketAddr::V4(local)) = socket.local_addr() else {
-            return "unavailable";
+        match socket.local_addr() {
+            Ok(SocketAddr::V4(local)) => RouteSource::Address(*local.ip()),
+            _ => RouteSource::Unavailable,
+        }
+    }
+
+    fn preview_source(target: Ipv4Addr, interfaces: &[Interface]) -> &'static str {
+        match route_source(target) {
+            RouteSource::Address(local) => source_class(local, interfaces),
+            RouteSource::NoRoute | RouteSource::Unavailable => "unavailable",
+        }
+    }
+
+    /// Whether the device address is reachable through a VPN before Connect dials it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum VpnRoute {
+        Ready,
+        Missing,
+        Unknown,
+    }
+
+    /// Conservative: only a route that clearly leaves through a non-VPN
+    /// interface, or no route at all, counts as missing. Any VPN source counts
+    /// as ready, so an unusual tunnel layout never blocks a working setup.
+    fn classify_vpn_route(
+        target: Ipv4Addr,
+        interfaces: &[Interface],
+        source: RouteSource,
+    ) -> VpnRoute {
+        if target.is_loopback()
+            || matching_peer_interface(interfaces, target)
+                .index()
+                .is_some()
+        {
+            return VpnRoute::Ready;
+        }
+        match source {
+            RouteSource::NoRoute => VpnRoute::Missing,
+            RouteSource::Unavailable => VpnRoute::Unknown,
+            RouteSource::Address(local) => match source_class(local, interfaces) {
+                "vpn" => VpnRoute::Ready,
+                "unavailable" => VpnRoute::Unknown,
+                _ => VpnRoute::Missing,
+            },
+        }
+    }
+
+    /// Local lookup only: reads interface addresses and asks the kernel for a
+    /// route. Sends no packets.
+    pub(crate) fn vpn_route(target: Ipv4Addr) -> VpnRoute {
+        let Some(interfaces) = local_interfaces() else {
+            return VpnRoute::Unknown;
         };
-        source_class(*local.ip(), interfaces)
+        classify_vpn_route(target, &interfaces, route_source(target))
     }
 
     unsafe fn ipv4_address(address: *const libc::sockaddr) -> Option<Ipv4Addr> {
@@ -608,6 +665,69 @@ mod apple {
         }
 
         #[test]
+        fn vpn_route_ready_through_exact_peer_or_vpn_source() {
+            let target = Ipv4Addr::new(10, 7, 0, 1);
+            let mut vpn = entry(9, Some(target), InterfaceKind::Vpn);
+            vpn.address = Ipv4Addr::new(10, 7, 0, 0);
+            assert_eq!(
+                classify_vpn_route(target, &[vpn], RouteSource::NoRoute),
+                VpnRoute::Ready
+            );
+            let mut other_vpn = entry(9, None, InterfaceKind::Vpn);
+            other_vpn.address = Ipv4Addr::new(10, 64, 0, 2);
+            assert_eq!(
+                classify_vpn_route(
+                    target,
+                    &[other_vpn],
+                    RouteSource::Address(other_vpn.address)
+                ),
+                VpnRoute::Ready
+            );
+        }
+
+        #[test]
+        fn vpn_route_missing_when_route_leaves_through_cellular_or_wifi() {
+            let target = Ipv4Addr::new(10, 7, 0, 1);
+            for kind in [InterfaceKind::Cellular, InterfaceKind::Wifi] {
+                let mut interface = entry(3, None, kind);
+                interface.address = Ipv4Addr::new(192, 168, 1, 20);
+                assert_eq!(
+                    classify_vpn_route(
+                        target,
+                        &[interface],
+                        RouteSource::Address(interface.address)
+                    ),
+                    VpnRoute::Missing
+                );
+            }
+            assert_eq!(
+                classify_vpn_route(target, &[], RouteSource::NoRoute),
+                VpnRoute::Missing
+            );
+        }
+
+        #[test]
+        fn vpn_route_unknown_when_source_cannot_be_classified() {
+            let target = Ipv4Addr::new(10, 7, 0, 1);
+            assert_eq!(
+                classify_vpn_route(target, &[], RouteSource::Unavailable),
+                VpnRoute::Unknown
+            );
+            assert_eq!(
+                classify_vpn_route(
+                    target,
+                    &[],
+                    RouteSource::Address(Ipv4Addr::new(192, 168, 1, 20))
+                ),
+                VpnRoute::Unknown
+            );
+            assert_eq!(
+                classify_vpn_route(Ipv4Addr::LOCALHOST, &[], RouteSource::NoRoute),
+                VpnRoute::Ready
+            );
+        }
+
+        #[test]
         fn selects_only_the_exact_vpn_peer() {
             let target = Ipv4Addr::new(10, 7, 0, 1);
             let entries = [
@@ -779,7 +899,20 @@ mod apple {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) use apple::probe;
+pub(crate) use apple::{VpnRoute, probe, vpn_route};
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VpnRoute {
+    Ready,
+    Missing,
+    Unknown,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub(crate) fn vpn_route(_target: std::net::Ipv4Addr) -> VpnRoute {
+    VpnRoute::Unknown
+}
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(crate) fn probe(_target: std::net::Ipv4Addr, _pairing_port: u16) -> Result<String, String> {
