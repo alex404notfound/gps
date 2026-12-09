@@ -7,8 +7,7 @@ struct RenewalCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Keep GPS available", systemImage: "arrow.clockwise.circle")
-                .font(.headline)
+            SectionHeader("Keep GPS available", systemImage: "arrow.clockwise.circle")
             if let expiration = model.expiration {
                 Text("Expires \(expiration.formatted(date: .abbreviated, time: .shortened))")
                     .font(.subheadline.weight(.semibold))
@@ -22,9 +21,8 @@ struct RenewalCard: View {
             }
             if model.isSignedIn {
                 Toggle("Automatic signing refresh", isOn: $model.enabled)
+                    .font(.subheadline)
                     .disabled(model.isBusy)
-                Text("GPS attempts renewal with three days remaining, when you open it and when iOS allows background work. For a daily trigger, add “Refresh GPS signing” to a Shortcuts automation and choose Run Immediately. Keep LocalDevVPN on. Refresh can run while locked after the first unlock following a restart. Open GPS once while unlocked after updating to enable this for your saved setup.")
-                    .font(.caption).foregroundStyle(.secondary)
                 Button {
                     Task { _ = try? await model.refresh() }
                 } label: {
@@ -32,7 +30,16 @@ struct RenewalCard: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.large)
                 .disabled(model.isBusy)
+
+                DisclosureGroup("How refresh works") {
+                    Text("GPS attempts renewal with three days remaining, when you open it and when iOS allows background work. For a daily trigger, add “Refresh GPS signing” to a Shortcuts automation and choose Run Immediately. Keep LocalDevVPN on. Refresh can run while locked after the first unlock following a restart. Open GPS once while unlocked after updating to enable this for your saved setup. Apple may request sign-in again. Refresh must succeed before GPS expires; iOS cannot launch an expired app to renew itself.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 8)
+                }
+                .font(.subheadline)
 
                 DisclosureGroup("Refresh without Wi-Fi") {
                     VStack(alignment: .leading, spacing: 10) {
@@ -62,17 +69,21 @@ struct RenewalCard: View {
             } else {
                 Text("Renew the seven-day profile on this iPhone using the Apple Account that signed GPS. Your password is used for sign-in; the saved session stays in this iPhone’s Keychain.")
                     .font(.subheadline).foregroundStyle(.secondary)
-                Button("Sign in & enable refresh") { showingSignIn = true }
-                    .buttonStyle(.borderedProminent)
+                Button { showingSignIn = true } label: {
+                    Text("Sign in & enable refresh").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
             }
             Text(model.status)
                 .font(.footnote).foregroundStyle(.secondary)
                 .textSelection(.enabled)
-            Text("Apple may request sign-in again. Refresh must succeed before GPS expires; iOS cannot launch an expired app to renew itself.")
-                .font(.caption).foregroundStyle(.secondary)
+            if !model.isSignedIn {
+                Text("Apple may request sign-in again. Refresh must succeed before GPS expires; iOS cannot launch an expired app to renew itself.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
-        .padding(16)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+        .card()
         .sheet(isPresented: $showingSignIn) { RenewalSignInSheet(model: model) }
         .task { await model.reload() }
     }

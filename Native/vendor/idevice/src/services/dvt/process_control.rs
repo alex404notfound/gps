@@ -52,6 +52,7 @@ pub struct ProcessControlClient<'a, R: ReadWrite> {
     channel: Channel<'a, R>,
 }
 
+#[cfg_attr(not(feature = "xctest"), allow(dead_code))]
 fn parse_u64_value(value: &Value) -> Option<u64> {
     match value {
         Value::Integer(v) => v.as_unsigned(),
@@ -60,6 +61,7 @@ fn parse_u64_value(value: &Value) -> Option<u64> {
     }
 }
 
+#[cfg_attr(not(feature = "xctest"), allow(dead_code))]
 fn extract_ns_error_message(value: &Value) -> Option<String> {
     let dict = match value {
         Value::Dictionary(dict) => dict,
@@ -231,6 +233,7 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
     ///
     /// # Returns
     /// * `Ok(u64)` - PID of the launched process
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn launch_with_options(
         &mut self,
         bundle_id: impl Into<String>,

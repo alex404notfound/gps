@@ -2,21 +2,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct AppAccessView: View {
-    @Environment(AppModel.self) private var model
-
-    @State private var isImporting = false
-    @State private var importError: String?
-    @State private var deviceIP = ""
-    @State private var isSavingAddress = false
-
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    connectionCard
-                    instructionsCard
-                    setupCard
-                    RenewalCard(model: model.renewal)
+                VStack(alignment: .leading, spacing: 16) {
+                    ConnectionCard()
+                    SetupCard()
+                    ConnectionHelpCard()
+                    RenewalCardHost()
                     DiagnosticsCard()
                 }
                 .padding(.horizontal, 18)
@@ -26,30 +19,32 @@ struct AppAccessView: View {
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("App Access")
             .navigationBarTitleDisplayMode(.large)
-            .onChange(of: model.configuredHost, initial: true) { _, host in
-                deviceIP = host ?? ""
-            }
-            .fileImporter(
-                isPresented: $isImporting,
-                allowedContentTypes: [.json]
-            ) { result in
-                switch result {
-                case .success(let url):
-                    importError = nil
-                    Task { @MainActor in
-                        await model.importSetup(from: url)
-                    }
-                case .failure(let error):
-                    importError = error.localizedDescription
-                }
-            }
         }
     }
+}
 
-    private var connectionCard: some View {
+/// Reads only `model.renewal`, so AppModel changes don't re-render the renewal card.
+private struct RenewalCardHost: View {
+    @Environment(AppModel.self) private var model
+    var body: some View { RenewalCard(model: model.renewal) }
+}
+
+private extension ConnectionState {
+    var isConnecting: Bool { self == .connecting }
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+}
+
+// MARK: - Connection
+
+private struct ConnectionCard: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Connection", systemImage: "network")
-                .font(.headline)
+            SectionHeader("Connection", systemImage: "network")
 
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: connectionIcon)
@@ -73,6 +68,7 @@ struct AppAccessView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.large)
             } else {
                 Button {
                     Task { await model.connect() }
@@ -81,7 +77,8 @@ struct AppAccessView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isConnecting || model.isCheckingCellularConnection)
+                .controlSize(.large)
+                .disabled(model.connectionState.isConnecting || model.isCheckingCellularConnection)
             }
 
             if model.needsLocalVPN && !model.connectionState.isConnected {
@@ -97,154 +94,12 @@ struct AppAccessView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(16)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
-    }
-
-    private var setupCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label("iPhone access", systemImage: "key.horizontal")
-                .font(.headline)
-
-            Text(model.setupSummary ?? "No GPS setup file imported.")
-                .font(.subheadline)
-                .foregroundStyle(model.setupSummary == nil ? .secondary : .primary)
-
-            if model.setupSummary != nil {
-                Text("Setup is saved securely on this iPhone and restored when GPS opens.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-
-            Button {
-                isImporting = true
-            } label: {
-                Label(model.setupSummary == nil ? "Import GPS setup file" : "Replace setup from backup", systemImage: "square.and.arrow.down")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-
-            if let importError {
-                Label(importError, systemImage: "exclamationmark.circle")
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-            }
-
-            if let host = model.configuredHost {
-                Divider()
-
-                Text("Device IP")
-                    .font(.subheadline.weight(.semibold))
-                Text("Current: \(host)")
-                    .font(.subheadline.monospaced())
-                    .foregroundStyle(.secondary)
-                Text("Enter the Device IP shown by LocalDevVPN. You can paste an address ending in /32.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                TextField("Connection address", text: $deviceIP)
-                    .keyboardType(.numbersAndPunctuation)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Device IP address")
-                    .disabled(addressEditingDisabled)
-
-                Button {
-                    isSavingAddress = true
-                    Task { @MainActor in
-                        await model.updateConnectionAddress(deviceIP)
-                        isSavingAddress = false
-                    }
-                } label: {
-                    Label(isSavingAddress ? "Saving…" : "Save connection address", systemImage: "checkmark.circle")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(addressEditingDisabled)
-            }
-
-        }
-        .padding(16)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
-    }
-
-    private var instructionsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Connect without Wi-Fi", systemImage: "antenna.radiowaves.left.and.right")
-                .font(.headline)
-
-            Text("The working cellular startup sequence for this iPhone:")
-                .font(.subheadline).foregroundStyle(.secondary)
-            instruction(1, "Keep LocalDevVPN on. Choose a saved place or enter coordinates before turning Cellular Data off.")
-            instruction(2, "Turn Cellular Data off briefly, return to GPS, and tap Connect.")
-            instruction(3, "In Location, tap Set location for your chosen place while data is still off.")
-            instruction(4, "Turn Cellular Data back on. Keep the connection open; Set and Reset work in that session.")
-            Text("Repeat after a disconnect or a lost session. Place search needs internet; saved places and coordinate entry work offline. On Wi-Fi, keep LocalDevVPN on and connect normally.")
-                .font(.caption).foregroundStyle(.secondary)
-
-            DisclosureGroup("Check a direct cellular connection") {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Unplug USB and disconnect GPS. Leave Wi-Fi off and Cellular Data and LocalDevVPN on. This checks the VPN and direct on-device addresses; allow up to 30 seconds. It does not change location.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button(model.isCheckingCellularConnection ? "Checking…" : "Check cellular connection") {
-                        Task { await model.checkCellularConnection() }
-                    }
-                    .disabled(model.isCheckingCellularConnection || isConnecting || model.connectionState.isConnected || model.operationState.isBusy)
-                    if let result = model.cellularConnectionCheck {
-                        ForEach(model.directConnectionCandidates, id: \.self) { host in
-                            Button("Try direct connection (\(host))") {
-                                Task { await model.connect(directHost: host) }
-                            }
-                            .disabled(model.isCheckingCellularConnection || isConnecting || model.connectionState.isConnected || model.operationState.isBusy)
-                        }
-                        if let directResult = model.directConnectionResult {
-                            Text(directResult)
-                                .font(.callout)
-                                .textSelection(.enabled)
-                            ShareLink(item: directResult) {
-                                Label("Share direct connection result", systemImage: "square.and.arrow.up")
-                            }
-                        }
-                        Text(result).font(.caption).textSelection(.enabled)
-                        ShareLink(item: result) {
-                            Label("Share check result", systemImage: "square.and.arrow.up")
-                        }
-                        .font(.caption)
-                    }
-                }
-                .padding(.top, 8)
-            }
-            .font(.subheadline)
-        }
-        .padding(16)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
-    }
-
-    private func instruction(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text("\(number)")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.tint)
-                .frame(width: 22, height: 22)
-                .background(Color.accentColor.opacity(0.12), in: Circle())
-            Text(text)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var isConnecting: Bool {
-        if case .connecting = model.connectionState { return true }
-        return false
-    }
-
-    private var addressEditingDisabled: Bool {
-        isConnecting || model.operationState.isBusy || isSavingAddress || model.isCheckingCellularConnection
+        .card()
     }
 
     private var connectTitle: String {
-        if isConnecting { return "Connecting…" }
-        if case .failed = model.connectionState { return "Try again" }
+        if model.connectionState.isConnecting { return "Connecting…" }
+        if model.connectionState.isFailed { return "Try again" }
         return "Connect"
     }
 
@@ -282,40 +137,251 @@ struct AppAccessView: View {
     }
 }
 
-private struct DiagnosticsCard: View {
+// MARK: - Setup
+
+private struct SetupCard: View {
     @Environment(AppModel.self) private var model
 
+    @State private var isImporting = false
+    @State private var importError: String?
+    @State private var deviceIP = ""
+    @State private var isSavingAddress = false
+    @State private var showsAddressEditor = false
+
     var body: some View {
-        let diagnosticText = model.diagnosticText
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
+            SectionHeader("iPhone access", systemImage: "key.horizontal")
+
+            Text(model.setupSummary ?? "No GPS setup file imported.")
+                .font(.subheadline)
+                .foregroundStyle(model.setupSummary == nil ? .secondary : .primary)
+
+            if model.setupSummary != nil {
+                Text("Setup is saved securely on this iPhone and restored when GPS opens.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Button {
+                isImporting = true
+            } label: {
+                Label(model.setupSummary == nil ? "Import GPS setup file" : "Replace setup from backup", systemImage: "square.and.arrow.down")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+
+            if let importError {
+                Label(importError, systemImage: "exclamationmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            if let host = model.configuredHost {
+                Divider()
+                DisclosureGroup(isExpanded: $showsAddressEditor) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Enter the Device IP shown by LocalDevVPN. You can paste an address ending in /32.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        TextField("Connection address", text: $deviceIP)
+                            .keyboardType(.numbersAndPunctuation)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("Device IP address")
+                            .disabled(addressEditingDisabled)
+
+                        Button {
+                            isSavingAddress = true
+                            Task { @MainActor in
+                                await model.updateConnectionAddress(deviceIP)
+                                isSavingAddress = false
+                            }
+                        } label: {
+                            Label(isSavingAddress ? "Saving…" : "Save connection address", systemImage: "checkmark.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(addressEditingDisabled)
+                    }
+                    .padding(.top, 10)
+                } label: {
+                    HStack {
+                        Text("Device IP")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(host)
+                            .font(.subheadline.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+        .card()
+        .onChange(of: model.configuredHost, initial: true) { _, host in
+            deviceIP = host ?? ""
+        }
+        .onChange(of: needsAddressAttention, initial: true) { _, needsAttention in
+            if needsAttention { showsAddressEditor = true }
+        }
+        .fileImporter(isPresented: $isImporting, allowedContentTypes: [.json]) { result in
+            switch result {
+            case .success(let url):
+                importError = nil
+                Task { @MainActor in
+                    await model.importSetup(from: url)
+                }
+            case .failure(let error):
+                importError = error.localizedDescription
+            }
+        }
+    }
+
+    private var needsAddressAttention: Bool {
+        model.needsLocalVPN || model.connectionState.isFailed
+    }
+
+    private var addressEditingDisabled: Bool {
+        model.connectionState.isConnecting || model.operationState.isBusy || isSavingAddress || model.isCheckingCellularConnection
+    }
+}
+
+// MARK: - Cellular help
+
+private struct ConnectionHelpCard: View {
+    @Environment(AppModel.self) private var model
+    @State private var isExpanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("The working cellular startup sequence for this iPhone:")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                instruction(1, "Keep LocalDevVPN on. Choose a saved place or enter coordinates before turning Cellular Data off.")
+                instruction(2, "Turn Cellular Data off briefly, return to GPS, and tap Connect.")
+                instruction(3, "In Location, tap Set location for your chosen place while data is still off.")
+                instruction(4, "Turn Cellular Data back on. Keep the connection open; Set and Reset work in that session.")
+                Text("Repeat after a disconnect or a lost session. Place search needs internet; saved places and coordinate entry work offline. On Wi-Fi, keep LocalDevVPN on and connect normally.")
+                    .font(.caption).foregroundStyle(.secondary)
+
+                DisclosureGroup("Check a direct cellular connection") {
+                    cellularCheck
+                        .padding(.top, 8)
+                }
+                .font(.subheadline)
+            }
+            .padding(.top, 12)
+        } label: {
+            SectionHeader("Connect without Wi-Fi", systemImage: "antenna.radiowaves.left.and.right")
+                .foregroundStyle(.primary)
+        }
+        .card()
+        .onChange(of: model.connectionState.isFailed, initial: true) { _, failed in
+            if failed { isExpanded = true }
+        }
+    }
+
+    private var cellularCheck: some View {
+        let busy = model.isCheckingCellularConnection || model.connectionState.isConnecting
+            || model.connectionState.isConnected || model.operationState.isBusy
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Unplug USB and disconnect GPS. Leave Wi-Fi off and Cellular Data and LocalDevVPN on. This checks the VPN and direct on-device addresses; allow up to 30 seconds. It does not change location.")
+                .font(.caption).foregroundStyle(.secondary)
+            Button(model.isCheckingCellularConnection ? "Checking…" : "Check cellular connection") {
+                Task { await model.checkCellularConnection() }
+            }
+            .disabled(busy)
+            if let result = model.cellularConnectionCheck {
+                ForEach(model.directConnectionCandidates, id: \.self) { host in
+                    Button("Try direct connection (\(host))") {
+                        Task { await model.connect(directHost: host) }
+                    }
+                    .disabled(busy)
+                }
+                if let directResult = model.directConnectionResult {
+                    Text(directResult)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                    ShareLink(item: directResult) {
+                        Label("Share direct connection result", systemImage: "square.and.arrow.up")
+                    }
+                }
+                Text(result).font(.caption).textSelection(.enabled)
+                ShareLink(item: result) {
+                    Label("Share check result", systemImage: "square.and.arrow.up")
+                }
+                .font(.caption)
+            }
+        }
+    }
+
+    private func instruction(_ number: Int, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text("\(number)")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.tint)
+                .frame(width: 22, height: 22)
+                .background(Color.accentColor.opacity(0.12), in: Circle())
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Diagnostics
+
+private struct DiagnosticsCard: View {
+    @Environment(AppModel.self) private var model
+    @State private var isExpanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Diagnostics", systemImage: "waveform.path.ecg.rectangle")
-                    .font(.headline)
+                Button {
+                    withAnimation(.snappy) { isExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 8) {
+                        SectionHeader("Diagnostics", systemImage: "waveform.path.ecg.rectangle")
+                            .foregroundStyle(.primary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
                 Spacer()
-                if !diagnosticText.isEmpty {
-                    ShareLink(item: diagnosticText) {
+                if !model.diagnosticText.isEmpty {
+                    ShareLink(item: model.diagnosticText) {
                         Label("Share", systemImage: "square.and.arrow.up")
                             .font(.subheadline)
                     }
                 }
             }
 
-            if diagnosticText.isEmpty {
-                Text("Connection and command details will appear here.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text(diagnosticText)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            // The log can be long and changes on every recorded event, so only
+            // lay it out when the user asks to see it.
+            if isExpanded {
+                if model.diagnosticText.isEmpty {
+                    Text("Connection and command details will appear here.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(model.diagnosticText)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                }
             }
-
         }
-        .padding(16)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+        .card()
     }
 }

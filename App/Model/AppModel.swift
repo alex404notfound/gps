@@ -157,11 +157,12 @@ final class AppModel {
             let response = try await search.start()
             guard generation == searchGeneration else { return }
             searchResults = response.mapItems.enumerated().compactMap { index, item in
-                let point = item.placemark.coordinate
+                let point = item.location.coordinate
                 let coordinate = Coordinate(latitude: point.latitude, longitude: point.longitude)
                 guard coordinate.isValid else { return nil }
                 return SearchResult(id: "\(index)-\(coordinate.formatted)", name: item.name ?? "Place",
-                                    subtitle: item.placemark.title ?? coordinate.formatted, coordinate: coordinate)
+                                    subtitle: item.addressRepresentations?.fullAddress(includingRegion: true, singleLine: true)
+                                        ?? coordinate.formatted, coordinate: coordinate)
             }
             statusMessage = searchResults.isEmpty ? "No places found. Try a city, address, or enter coordinates." : nil
             statusIsFromSearch = searchResults.isEmpty

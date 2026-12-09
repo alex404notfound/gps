@@ -86,6 +86,7 @@ fn remote_timeout_error(timeout: std::time::Duration) -> IdeviceError {
 }
 
 #[cfg(not(feature = "xctest"))]
+#[cfg_attr(not(feature = "xctest"), allow(dead_code))]
 fn remote_timeout_error(timeout: std::time::Duration) -> IdeviceError {
     IdeviceError::Socket(io::Error::new(
         io::ErrorKind::TimedOut,
@@ -169,6 +170,7 @@ type IncomingChannelInitializer<W> = Arc<
         + Sync,
 >;
 
+#[cfg_attr(not(feature = "xctest"), allow(dead_code))]
 pub(crate) enum IncomingHandlerOutcome {
     Unhandled,
     HandledNoReply,
@@ -182,6 +184,7 @@ struct ChannelQueue {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "xctest"), allow(dead_code))]
 struct ChannelMetadata {
     code: i32,
     identifier: String,
@@ -194,6 +197,7 @@ struct IncomingChannelRegistration<W> {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "xctest"), allow(dead_code))]
 enum CapabilityHandshakeState {
     Pending,
     Skipped,
@@ -313,6 +317,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     }
 
     /// Returns the peer capabilities received during `_notifyOfPublishedCapabilities:`.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn supported_identifiers(&self) -> Option<Dictionary> {
         match &*self.shared.supported_identifiers.lock().await {
             CapabilityHandshakeState::Received(dict) => Some(dict.clone()),
@@ -321,6 +326,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     }
 
     /// Waits for `_notifyOfPublishedCapabilities:` from the remote side.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn wait_for_capabilities(
         &self,
         timeout: std::time::Duration,
@@ -353,6 +359,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
 
     /// Performs the DTX capability handshake, mirroring pymobiledevice3's
     /// `DTXConnection._perform_handshake()`.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn perform_handshake(
         &mut self,
         capabilities: Option<Dictionary>,
@@ -461,6 +468,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     ///
     /// This is a service-level alias for `make_channel()` that mirrors the
     /// terminology used by pymobiledevice3's `DTXConnection.open_channel()`.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn open_service_channel<'c>(
         &'c mut self,
         identifier: &str,
@@ -473,6 +481,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     /// Mirrors pymobiledevice3's proxy-channel naming model, where the caller
     /// reasons about the two sub-services and the transport constructs the
     /// wire identifier.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn make_proxy_channel<'c>(
         &'c mut self,
         local_service: &str,
@@ -486,6 +495,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     ///
     /// This is a service-level alias for `make_proxy_channel()` that matches
     /// the "proxy service" terminology used in pymobiledevice3.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn open_proxied_service_channel<'c>(
         &'c mut self,
         local_service: &str,
@@ -502,6 +512,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     }
 
     /// Returns an owned handle for an existing registered channel.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) fn accept_owned_channel(&self, code: i32) -> OwnedChannel<R> {
         OwnedChannel {
             label: self.label.clone(),
@@ -517,6 +528,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     /// closely: the handler is installed before we acknowledge the channel
     /// request, so the channel can start handling inbound invokes
     /// immediately after the peer receives the OK reply.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn register_incoming_channel_initializer<F, Fut>(
         &mut self,
         identifiers: &[&str],
@@ -560,6 +572,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
         self.shared.registry_notify.notify_waiters();
     }
 
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn wait_for_registered_channel_code(
         &self,
         identifiers: &[&str],
@@ -592,6 +605,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
     }
 
     /// Waits for the code of a service channel matching one of the given identifiers.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn wait_for_service_channel_code(
         &self,
         identifiers: &[&str],
@@ -602,6 +616,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
             .await
     }
 
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn wait_for_proxied_channel_code(
         &self,
         identifiers: &[&str],
@@ -643,6 +658,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
 
     /// Waits for the code of a proxied service channel whose local or remote
     /// sub-service matches one of `identifiers`.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn wait_for_proxied_service_channel_code(
         &self,
         identifiers: &[&str],
@@ -654,6 +670,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
             .await
     }
 
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     async fn find_registered_channel_code(
         &self,
         identifiers: &[&str],
@@ -667,6 +684,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
         })
     }
 
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     async fn find_registered_proxied_channel_code(
         &self,
         identifiers: &[&str],
@@ -693,6 +711,7 @@ impl<R: ReadWrite> RemoteServerClient<R> {
         })
     }
 
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     fn parse_dtxproxy_identifier(identifier: &str, remote_channel: bool) -> Option<(&str, &str)> {
         let mut parts = identifier.split(':');
         let prefix = parts.next()?;
@@ -1297,6 +1316,7 @@ impl<W: tokio::io::AsyncWrite + Unpin> RemoteServerShared<W> {
 
 impl<R: ReadWrite> Channel<'_, R> {
     /// Converts this borrowed channel handle into an owned/shared one.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) fn detach(&self) -> OwnedChannel<R> {
         OwnedChannel {
             label: self.client.label.clone(),
@@ -1384,6 +1404,7 @@ impl<R: ReadWrite + 'static> OwnedChannel<R> {
     }
 
     /// Reads the next queued message with a timeout.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn read_message_timeout(
         &mut self,
         timeout: std::time::Duration,
@@ -1414,6 +1435,7 @@ impl<R: ReadWrite + 'static> OwnedChannel<R> {
     }
 
     /// Calls a method on this channel and waits for the correlated reply.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn call_method_with_reply(
         &mut self,
         method: Option<impl Into<plist::Value>>,
@@ -1456,6 +1478,7 @@ impl<R: ReadWrite + 'static> OwnedChannel<R> {
     }
 
     /// Registers an incoming handler for this channel.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn set_incoming_handler<F, Fut>(&mut self, handler: F)
     where
         F: Fn(Message) -> Fut + Send + Sync + 'static,
@@ -1470,11 +1493,13 @@ impl<R: ReadWrite + 'static> OwnedChannel<R> {
     }
 
     /// Removes the incoming handler for this channel.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn clear_incoming_handler(&mut self) {
         self.shared.handlers.lock().await.remove(&self.channel);
     }
 
     /// Sends a raw reply for an incoming message on this channel.
+    #[cfg_attr(not(feature = "xctest"), allow(dead_code))]
     pub(crate) async fn send_raw_reply_for(
         &mut self,
         incoming_msg_id: u32,
